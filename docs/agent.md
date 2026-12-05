@@ -135,4 +135,5 @@ cose_message.encode()?;
 ```
 To verify externally,
 [`CoseMessage::counter_to_verify`](crate::message::CoseMessage::counter_to_verify) and
-[`CoseAgent::counter_to_verify`](CoseAgent::counter_to_verify) returns the signature bytes.
+[`CoseAgent::counter_to_verify`](CoseAgent::counter_to_verify) return the bytes to verify. Verify
+them against the counter signature in the signed layer's header: `header.counters()[c].payload()`.

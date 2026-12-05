@@ -1,6 +1,5 @@
 //! Errors returned by the module, including
-use cbor::decoder::DecodeError;
-use cbor::encoder::EncodeError;
+use crate::cbor;
 use openssl::error;
 use std::{error::Error, fmt, io};
 
@@ -50,12 +49,10 @@ pub enum CoseError {
     CryptoStack(error::ErrorStack),
     /// An OpenSSL operation failed
     Crypto(error::Error),
+    /// CBOR error
+    Cbor(cbor::Error),
     /// An I/O error occured during encoding or decoding
     Io(io::Error),
-    /// CBOR encoding failed
-    Encode(EncodeError),
-    /// CBOR decoding failed
-    Decode(DecodeError),
 }
 
 /// The field named by [`CoseError::Invalid`] and [`CoseError::Missing`]
@@ -64,6 +61,7 @@ pub enum CoseError {
 pub enum CoseField {
     Alg,
     Crv,
+    CrvK,
     KeyOp,
     Kid,
     StaticKid,
@@ -108,7 +106,7 @@ pub enum CoseField {
     X5TSender,
     X5TSenderAlg,
     X5USender,
-    Signer,
+    Agent,
 }
 
 macro_rules! wrap_errors {
@@ -125,8 +123,7 @@ wrap_errors! {
     CryptoStack(error::ErrorStack),
     Crypto(error::Error),
     Io(io::Error),
-    Encode(EncodeError),
-    Decode(DecodeError),
+    Cbor(cbor::Error),
 }
 
 impl fmt::Display for CoseError {
@@ -160,8 +157,7 @@ impl fmt::Display for CoseError {
             CoseError::NotSecured => f.write_str("content not secured"),
             CoseError::CryptoStack(_) | CoseError::Crypto(_) => f.write_str("OpenSSL error"),
             CoseError::Io(_) => f.write_str("I/O error"),
-            CoseError::Encode(_) => f.write_str("CBOR encoding error"),
-            CoseError::Decode(_) => f.write_str("CBOR decoding error"),
+            CoseError::Cbor(e) => write!(f, "CBOR decoding error: {}", e),
         }
     }
 }
@@ -172,8 +168,7 @@ impl Error for CoseError {
             CoseError::CryptoStack(e) => Some(e),
             CoseError::Crypto(e) => Some(e),
             CoseError::Io(e) => Some(e),
-            CoseError::Encode(e) => Some(e),
-            CoseError::Decode(e) => Some(e),
+            CoseError::Cbor(e) => Some(e),
             _ => None,
         }
     }

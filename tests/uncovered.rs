@@ -1,6 +1,6 @@
 use cose::agent::CoseAgent;
 use cose::algs;
-use cose::errors::{CoseError, CoseResult, CoseResultWithRet};
+use cose::errors::{CoseError, CoseField, CoseResult, CoseResultWithRet};
 use cose::headers::{
     self,
     Bucket::{Critical, Protected, Unprotected},
@@ -73,7 +73,7 @@ fn encode_a_1_1() -> CoseResult {
     agent.header.set_alg(algs::ES256, Protected);
     agent.key(&key)?;
 
-    sign.add_agent(agent)?;
+    sign.add_agent(agent);
     sign.secure_content(None)?;
 
     let mut counter = CoseAgent::new_counter_sig();
@@ -205,7 +205,7 @@ fn encode_a_3_1() -> CoseResult {
     // kid second to match vector
     agent.header.set_kid(kid, Unprotected);
 
-    enc.add_agent(agent)?;
+    enc.add_agent(agent);
 
     enc.secure_content(None)?;
 
@@ -272,7 +272,7 @@ fn encode_a_5_1() -> CoseResult {
     agent.header.set_kid(kid, Unprotected);
     agent.key(&key)?;
 
-    mac.add_agent(agent)?;
+    mac.add_agent(agent);
 
     mac.secure_content(None)?;
 
@@ -306,7 +306,7 @@ fn encode_v2_on_signer() -> CoseResult {
     agent.header.set_alg(algs::EDDSA, Protected);
     agent.key(&key)?;
 
-    sign.add_agent(agent)?;
+    sign.add_agent(agent);
     sign.secure_content(None)?;
 
     let mut counter = CoseAgent::new_counter_sig();
@@ -429,7 +429,7 @@ fn external_counter_sign() -> CoseResult {
     agent.header.set_kid(kid, Unprotected);
     agent.key(&key)?;
 
-    mac.add_agent(agent)?;
+    mac.add_agent(agent);
 
     mac.secure_content(None)?;
 
@@ -560,4 +560,62 @@ fn counter_before_secured() -> CoseResult {
         Err(CoseError::NotSecured)
     ));
     Ok(())
+}
+
+fn x5chain_sender_roundtrip(chain: Vec<Vec<u8>>) -> CoseResultWithRet<Vec<u8>> {
+    let mut msg = CoseMessage::new_encrypt();
+    msg.payload = b"This is the content.".to_vec();
+    msg.header.set_alg(algs::A128GCM, Protected);
+    msg.header.set_iv(vec![7; 12], Unprotected);
+
+    let mut rec = CoseAgent::new();
+    rec.header.set_alg(algs::ECDH_SS_A128KW, Protected);
+    rec.header.set_kid(b"11".to_vec(), Unprotected);
+    rec.header.set_x5chain_sender(chain, Unprotected);
+    rec.header
+        .set_x5_private(include_bytes!("x5chain/leaf_key.der").to_vec());
+    rec.key(&get_key(b"11")?)?;
+    msg.add_agent(rec);
+    msg.secure_content(None)?;
+    msg.encode()?;
+
+    let mut decoded = CoseMessage::new_from_bytes(msg.bytes)?;
+    decoded.init_decoder(None)?;
+    decoded.agent_mut(0).unwrap().key(&get_key(b"11")?)?;
+    decoded.decode(None, Some(0))
+}
+
+#[test]
+fn x5chain_sender() -> CoseResult {
+    let [leaf, inter, root] = <[Vec<u8>; 3]>::try_from(x5chain()).unwrap();
+    let invalid = |chain| {
+        matches!(
+            x5chain_sender_roundtrip(chain),
+            Err(CoseError::Invalid(CoseField::KeyChain))
+        )
+    };
+
+    // full chain w/ and w/o the root
+    assert_eq!(
+        x5chain_sender_roundtrip(vec![leaf.clone(), inter.clone(), root.clone()])?,
+        b"This is the content."
+    );
+    assert_eq!(
+        x5chain_sender_roundtrip(vec![leaf.clone(), inter.clone()])?,
+        b"This is the content."
+    );
+
+    // missing chain link
+    assert!(invalid(vec![leaf.clone(), root.clone()]));
+    // wrong order
+    assert!(invalid(vec![inter, leaf, root]));
+    Ok(())
+}
+
+fn x5chain() -> Vec<Vec<u8>> {
+    vec![
+        include_bytes!("x5chain/leaf.der").to_vec(),
+        include_bytes!("x5chain/inter.der").to_vec(),
+        include_bytes!("x5chain/root.der").to_vec(),
+    ]
 }

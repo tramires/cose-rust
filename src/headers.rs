@@ -2,12 +2,11 @@
 use crate::agent::CoseAgent;
 use crate::algs::{thumbprint, verify_chain, verify_thumbprint};
 use crate::algs::{HASH_ALGS, SIGNING_ALGS};
-use crate::common::{get_alg_id, required, text_int_to_id, MAX_BYTES};
+use crate::cbor::{Decoder, Encoder, Type};
+use crate::common::{get_alg_id, required, text_int_to_id};
 use crate::cose_struct::COUNTER_SIGNATURE;
 use crate::errors::{CoseError, CoseField, CoseResult, CoseResultWithRet};
 use crate::keys::{self, CoseKey};
-use cbor::{types::Type, Config, Decoder, Encoder};
-use std::io::Cursor;
 
 // Common headers
 pub const SALT: i32 = -20;
@@ -34,7 +33,6 @@ pub const PARTY_V_OTHER: i32 = -26;
 pub const EPHEMERAL_KEY: i32 = -1;
 pub const STATIC_KEY: i32 = -2;
 pub const STATIC_KEY_ID: i32 = -3;
-const UINT: [Type; 4] = [Type::UInt16, Type::UInt32, Type::UInt64, Type::UInt8];
 
 // X5
 pub const X5BAG: i32 = 32;
@@ -71,96 +69,6 @@ pub enum Bucket {
 pub enum Party {
     U,
     V,
-}
-
-fn counter_label(counter: &CoseAgent) -> i32 {
-    if counter.v1 {
-        COUNTER_SIG
-    } else {
-        COUNTER_SIG_V2
-    }
-}
-
-fn read_text(
-    decoder: &mut Decoder<Cursor<Vec<u8>>>,
-    start: u8,
-    field: CoseField,
-) -> CoseResultWithRet<String> {
-    let bytes = decoder.kernel().raw_data(start, MAX_BYTES)?;
-    String::from_utf8(bytes).map_err(|_| CoseError::Invalid(field))
-}
-
-fn encode_x5(encoder: &mut Encoder<Vec<u8>>, certs: &[Vec<u8>], is_chain: bool) -> CoseResult {
-    match certs {
-        [] => return Err(CoseError::EmptyX5),
-        [cert] => encoder.bytes(cert)?,
-        _ => {
-            if is_chain {
-                verify_chain(certs)?;
-            }
-            encoder.array(certs.len())?;
-            for cert in certs {
-                encoder.bytes(cert)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_x5(
-    decoder: &mut Decoder<Cursor<Vec<u8>>>,
-    is_chain: bool,
-    field: CoseField,
-) -> CoseResultWithRet<Vec<Vec<u8>>> {
-    let type_info = decoder.kernel().typeinfo()?;
-    if type_info.0 == Type::Array {
-        let len = decoder.kernel().unsigned(type_info.1)?;
-        if len < 2 {
-            return Err(CoseError::Invalid(field));
-        }
-        let certs = (0..len)
-            .map(|_| decoder.bytes())
-            .collect::<Result<Vec<Vec<u8>>, _>>()?;
-        if is_chain {
-            verify_chain(&certs)?;
-        }
-        Ok(certs)
-    } else if type_info.0 == Type::Bytes {
-        Ok(vec![decoder.kernel().raw_data(type_info.1, MAX_BYTES)?])
-    } else {
-        Err(CoseError::Invalid(field))
-    }
-}
-
-fn encode_x5t(
-    encoder: &mut Encoder<Vec<u8>>,
-    thumbprint: &[u8],
-    alg: i32,
-    chain: Option<&[Vec<u8>]>,
-) -> CoseResult {
-    if let Some(l) = chain.and_then(|c| c.first()) {
-        verify_thumbprint(l, thumbprint, &alg)?;
-    }
-    encoder.array(2)?;
-    encoder.i32(alg)?;
-    encoder.bytes(thumbprint)?;
-    Ok(())
-}
-
-fn decode_x5t(
-    decoder: &mut Decoder<Cursor<Vec<u8>>>,
-    chain: Option<&[Vec<u8>]>,
-    field: CoseField,
-) -> CoseResultWithRet<(i32, Vec<u8>)> {
-    if decoder.array()? != 2 {
-        return Err(CoseError::Invalid(field));
-    }
-    let alg = text_int_to_id(decoder, None, get_alg_id)?;
-    let thumbprint = decoder.bytes()?;
-    if let Some(l) = chain.and_then(|c| c.first()) {
-        verify_thumbprint(l, &thumbprint, &alg)?;
-    }
-    Ok((alg, thumbprint))
 }
 
 #[derive(Clone, Default)]
@@ -211,7 +119,7 @@ impl CoseHeader {
         alg -> Option<i32>,
         /// Hash algorithm of `x5t`.
         x5t_alg -> Option<i32>,
-        /// Hash algorithm of `x5_sender`
+        /// Hash algorithm of `x5t_sender`
         x5t_sender_alg -> Option<i32>,
     }
 
@@ -275,38 +183,6 @@ impl CoseHeader {
     #[must_use]
     pub fn content_type(&self) -> Option<&ContentTypeTypes> {
         self.content_type.as_ref()
-    }
-
-    pub(crate) fn remove_label(&mut self, label: i32) {
-        self.unprotected.retain(|&x| x != label);
-        self.protected.retain(|&x| x != label);
-        self.crit.retain(|&x| x != label);
-    }
-
-    fn reg_label(&mut self, label: i32, bucket: Bucket) {
-        self.remove_label(label);
-        match bucket {
-            Bucket::Unprotected => self.unprotected.push(label),
-            Bucket::Protected => self.protected.push(label),
-            Bucket::Critical => {
-                self.protected.push(label);
-                self.crit.push(label);
-            }
-        }
-    }
-
-    fn clear_key_sender(&mut self) {
-        for label in [EPHEMERAL_KEY, STATIC_KEY, STATIC_KEY_ID].iter() {
-            self.remove_label(*label);
-        }
-        self.ecdh_key = keys::CoseKey::new();
-        self.static_kid = None;
-    }
-
-    fn clear_cert_sender(&mut self) {
-        self.remove_label(X5CHAIN_SENDER);
-        self.x5chain_sender = None;
-        self.x5_private = Vec::new();
     }
 
     /// Sets the algorithm identifier
@@ -407,6 +283,10 @@ impl CoseHeader {
     }
 
     /// Sets X509 chain of certificates.
+    ///
+    /// When decoding, the chain is checked for consistency only (each certificate signed by the
+    /// next; it may end before the root). It is not checked against any trust anchor: the
+    /// application must do that before acting on the message (RFC 9360 Section 2).
     pub fn set_x5chain(&mut self, x5chain: impl Into<Vec<Vec<u8>>>, bucket: Bucket) {
         self.reg_label(X5CHAIN, bucket);
         self.x5chain = Some(x5chain.into());
@@ -419,6 +299,10 @@ impl CoseHeader {
     }
 
     /// Sets sender X509 chain of certificates for ECDH.
+    ///
+    /// When decoding, the chain is checked for consistency only (each certificate signed by the
+    /// next; it may end before the root). It is not checked against any trust anchor: the
+    /// application must do that before acting on the message (RFC 9360 Section 2).
     pub fn set_x5chain_sender(&mut self, x5chain: impl Into<Vec<Vec<u8>>>, bucket: Bucket) {
         self.clear_key_sender();
         self.reg_label(X5CHAIN_SENDER, bucket);
@@ -499,13 +383,47 @@ impl CoseHeader {
     /// Sets ECDH COSE Key without placing it in the message.
     ///
     /// This is meant to be used to supply the sender's static key when decoding a message that
-    /// onlycarries its Key ID (static kid).
+    /// only carries its Key ID (static kid).
     pub fn set_ecdh_key(&mut self, key: keys::CoseKey) {
         self.ecdh_key = key;
     }
 
-    pub(crate) fn get_alg(&self) -> CoseResultWithRet<i32> {
-        self.alg.ok_or(CoseError::Missing(CoseField::Alg))
+    fn reg_label(&mut self, label: i32, bucket: Bucket) {
+        self.remove_label(label);
+        match bucket {
+            Bucket::Unprotected => self.unprotected.push(label),
+            Bucket::Protected => self.protected.push(label),
+            Bucket::Critical => {
+                self.protected.push(label);
+                self.crit.push(label);
+            }
+        }
+    }
+
+    fn clear_key_sender(&mut self) {
+        for label in [EPHEMERAL_KEY, STATIC_KEY, STATIC_KEY_ID].iter() {
+            self.remove_label(*label);
+        }
+        self.ecdh_key = keys::CoseKey::new();
+        self.static_kid = None;
+    }
+
+    fn clear_cert_sender(&mut self) {
+        self.remove_label(X5CHAIN_SENDER);
+        self.x5chain_sender = None;
+        self.x5_private = Vec::new();
+    }
+
+    /// Returns the counter signatures indices on the message with the provided key ID `kid`.
+    ///
+    /// Key IDs are not unique, so multiple counter signatures can match.
+    pub fn counter_indices(&self, kid: &[u8]) -> Vec<usize> {
+        self.counters
+            .iter()
+            .enumerate()
+            .filter(|(_, agent)| agent.header.kid.as_deref() == Some(kid))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     pub(crate) fn add_counter(&mut self, counter: CoseAgent) -> CoseResult {
@@ -524,12 +442,34 @@ impl CoseHeader {
         Ok(())
     }
 
-    fn encode_labels(
-        &mut self,
-        encoder: &mut Encoder<Vec<u8>>,
-        prot: bool,
-        track: bool,
-    ) -> CoseResult {
+    pub(crate) fn encode_unprotected(&mut self, encoder: &mut Encoder) -> CoseResult {
+        encoder.object(self.unprotected.len());
+        self.encode_labels(encoder, false, true)
+    }
+
+    pub(crate) fn get_protected_bstr(&mut self, verify_label: bool) -> CoseResultWithRet<Vec<u8>> {
+        let mut ph_bstr = Vec::new();
+        let mut encoder = Encoder::new();
+        let prot_len = self.protected.len();
+        let crit_len = self.crit.len();
+        if crit_len > 0 || prot_len > 0 {
+            if crit_len > 0 {
+                encoder.object(prot_len + 1);
+                encoder.i32(CRIT);
+                encoder.array(crit_len);
+                for i in &self.crit {
+                    encoder.i32(*i);
+                }
+            } else {
+                encoder.object(prot_len);
+            }
+            self.encode_labels(&mut encoder, true, verify_label)?;
+            ph_bstr = encoder.into_bytes();
+        }
+        Ok(ph_bstr)
+    }
+
+    fn encode_labels(&mut self, encoder: &mut Encoder, prot: bool, track: bool) -> CoseResult {
         let labels = if prot {
             self.protected.clone()
         } else {
@@ -539,113 +479,24 @@ impl CoseHeader {
             if track {
                 self.track_label(label)?;
             }
-            encoder.i32(label)?;
+            encoder.i32(label);
             self.encode_label(label, encoder, prot)?;
         }
         Ok(())
     }
 
-    pub(crate) fn encode_unprotected(&mut self, encoder: &mut Encoder<Vec<u8>>) -> CoseResult {
-        encoder.object(self.unprotected.len())?;
-        self.encode_labels(encoder, false, true)
-    }
-
-    pub(crate) fn get_protected_bstr(&mut self, verify_label: bool) -> CoseResultWithRet<Vec<u8>> {
-        let mut ph_bstr = Vec::new();
-        let mut encoder = Encoder::new(Vec::new());
-        let prot_len = self.protected.len();
-        let crit_len = self.crit.len();
-        if crit_len > 0 || prot_len > 0 {
-            if crit_len > 0 {
-                encoder.object(prot_len + 1)?;
-                encoder.i32(CRIT)?;
-                encoder.array(crit_len)?;
-                for i in &self.crit {
-                    encoder.i32(*i)?;
-                }
-            } else {
-                encoder.object(prot_len)?;
-            }
-            self.encode_labels(&mut encoder, true, verify_label)?;
-            ph_bstr = encoder.into_writer();
-        }
-        Ok(ph_bstr)
-    }
-
-    pub(crate) fn decode_bucket(
-        &mut self,
-        decoder: &mut Decoder<Cursor<Vec<u8>>>,
-        protected: bool,
-        is_counter_sig: bool,
-    ) -> CoseResult {
-        if protected {
-            self.protected.clear();
-        } else {
-            self.unprotected.clear();
-        }
-        for _ in 0..decoder.object()? {
-            let label = decoder.i32()?;
-            self.track_label(label)?;
-            self.decode_label(label, decoder, protected, is_counter_sig)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn decode_unprotected(
-        &mut self,
-        decoder: &mut Decoder<Cursor<Vec<u8>>>,
-        is_counter_sig: bool,
-    ) -> CoseResult {
-        self.decode_bucket(decoder, false, is_counter_sig)
-    }
-
-    pub(crate) fn decode_protected_bstr(&mut self, ph_bstr: &[u8]) -> CoseResult {
-        let mut decoder = Decoder::new(Config::default(), Cursor::new(ph_bstr.to_vec()));
-        self.decode_bucket(&mut decoder, true, false)
-    }
-
-    fn bstr_field(&mut self, label: i32) -> Option<(&mut Option<Vec<u8>>, CoseField)> {
-        Some(match label {
-            KID => (&mut self.kid, CoseField::Kid),
-            IV => (&mut self.iv, CoseField::Iv),
-            PARTIAL_IV => (&mut self.partial_iv, CoseField::PartialIv),
-            SALT => (&mut self.salt, CoseField::Salt),
-            PARTY_U_IDENTITY => (&mut self.party_u_identity, CoseField::PartyUIdentity),
-            PARTY_U_NONCE => (&mut self.party_u_nonce, CoseField::PartyUNonce),
-            PARTY_U_OTHER => (&mut self.party_u_other, CoseField::PartyUOther),
-            PARTY_V_IDENTITY => (&mut self.party_v_identity, CoseField::PartyVIdentity),
-            PARTY_V_NONCE => (&mut self.party_v_nonce, CoseField::PartyVNonce),
-            PARTY_V_OTHER => (&mut self.party_v_other, CoseField::PartyVOther),
-            STATIC_KEY_ID => (&mut self.static_kid, CoseField::StaticKid),
-            _ => return None,
-        })
-    }
-
-    fn track_label(&mut self, label: i32) -> CoseResult {
-        if self.labels_found.contains(&label) {
-            return Err(CoseError::DuplicateLabel(label));
-        };
-        self.labels_found.push(label);
-        Ok(())
-    }
-
-    fn encode_label(
-        &mut self,
-        label: i32,
-        encoder: &mut Encoder<Vec<u8>>,
-        protected: bool,
-    ) -> CoseResult {
+    fn encode_label(&mut self, label: i32, encoder: &mut Encoder, protected: bool) -> CoseResult {
         if let Some((field, name)) = self.bstr_field(label) {
-            encoder.bytes(required(field, name)?)?;
+            encoder.bytes(required(field, name)?);
             return Ok(());
         }
         match label {
             ALG => {
-                encoder.i32(self.alg.ok_or(CoseError::Missing(CoseField::Alg))?)?;
+                encoder.i32(self.get_alg()?);
             }
             CONTENT_TYPE => match required(&self.content_type, CoseField::ContentType)? {
-                ContentTypeTypes::Uint(v) => encoder.u32(*v)?,
-                ContentTypeTypes::Tstr(v) => encoder.text(v)?,
+                ContentTypeTypes::Uint(v) => encoder.u32(*v),
+                ContentTypeTypes::Tstr(v) => encoder.text(v),
             },
 
             X5BAG => encode_x5(encoder, required(&self.x5bag, CoseField::X5Bag)?, false)?,
@@ -669,8 +520,8 @@ impl CoseHeader {
                     .ok_or(CoseError::Missing(CoseField::X5TSenderAlg))?,
                 self.x5chain_sender.as_deref(),
             )?,
-            X5U => encoder.text(required(&self.x5u, CoseField::X5U)?)?,
-            X5U_SENDER => encoder.text(required(&self.x5u_sender, CoseField::X5USender)?)?,
+            X5U => encoder.text(required(&self.x5u, CoseField::X5U)?),
+            X5U_SENDER => encoder.text(required(&self.x5u_sender, CoseField::X5USender)?),
 
             EPHEMERAL_KEY | STATIC_KEY => {
                 let mut encode_ecdh = self.ecdh_key.clone();
@@ -690,7 +541,7 @@ impl CoseHeader {
                     .filter(|c| counter_label(c) == label)
                     .collect();
                 if counters.len() > 1 {
-                    encoder.array(counters.len())?;
+                    encoder.array(counters.len());
                 }
                 for counter in counters {
                     counter.encode(encoder)?;
@@ -701,34 +552,46 @@ impl CoseHeader {
         Ok(())
     }
 
-    fn check_repeated_sender_key(&self, label: i32) -> CoseResult {
-        let fail = SENDER_KEY_LABELS
-            .iter()
-            .any(|&other| other != label && self.labels_found.contains(&other));
-        if fail {
-            return Err(CoseError::MultipleSenderKeys);
-        }
-        Ok(())
+    pub(crate) fn get_alg(&self) -> CoseResultWithRet<i32> {
+        self.alg.ok_or(CoseError::Missing(CoseField::Alg))
     }
 
-    fn push_counter_sig(
+    pub(crate) fn decode_unprotected(
         &mut self,
-        decoder: &mut Decoder<Cursor<Vec<u8>>>,
-        ph_bstr: Vec<u8>,
-        v1: bool,
+        decoder: &mut Decoder,
+        is_counter_sig: bool,
     ) -> CoseResult {
-        let mut counter = CoseAgent::new_counter_sig();
-        counter.v1 = v1;
-        counter.ph_bstr = ph_bstr;
-        counter.decode(decoder)?;
-        self.counters.push(counter);
+        self.decode_bucket(decoder, false, is_counter_sig)
+    }
+
+    pub(crate) fn decode_protected_bstr(&mut self, ph_bstr: &[u8]) -> CoseResult {
+        let mut decoder = Decoder::new(ph_bstr.to_vec());
+        self.decode_bucket(&mut decoder, true, false)
+    }
+
+    pub(crate) fn decode_bucket(
+        &mut self,
+        decoder: &mut Decoder,
+        protected: bool,
+        is_counter_sig: bool,
+    ) -> CoseResult {
+        if protected {
+            self.protected.clear();
+        } else {
+            self.unprotected.clear();
+        }
+        for _ in 0..decoder.object()? {
+            let label = decoder.i32()?;
+            self.track_label(label)?;
+            self.decode_label(label, decoder, protected, is_counter_sig)?;
+        }
         Ok(())
     }
 
     fn decode_label(
         &mut self,
         label: i32,
-        decoder: &mut Decoder<Cursor<Vec<u8>>>,
+        decoder: &mut Decoder,
         protected: bool,
         is_counter_sig: bool,
     ) -> CoseResult {
@@ -741,7 +604,7 @@ impl CoseHeader {
             self.check_repeated_sender_key(label)?;
         }
         match label {
-            ALG => self.alg = Some(text_int_to_id(decoder, None, get_alg_id)?),
+            ALG => self.alg = Some(text_int_to_id(decoder, get_alg_id)?),
 
             CRIT if protected => {
                 self.crit = Vec::new();
@@ -750,37 +613,28 @@ impl CoseHeader {
                 }
             }
             CONTENT_TYPE => {
-                let type_info = decoder.kernel().typeinfo()?;
-                if type_info.0 == Type::Text {
-                    self.content_type = Some(ContentTypeTypes::Tstr(read_text(
-                        decoder,
-                        type_info.1,
-                        CoseField::ContentType,
-                    )?));
-                } else if UINT.contains(&type_info.0) {
-                    self.content_type =
-                        Some(ContentTypeTypes::Uint(decoder.kernel().u32(&type_info)?));
-                } else {
-                    return Err(CoseError::Invalid(CoseField::ContentType));
-                }
+                self.content_type = Some(match decoder.peek()? {
+                    Type::Text => ContentTypeTypes::Tstr(decoder.text()?),
+                    Type::UInt => ContentTypeTypes::Uint(decoder.u32()?),
+                    _ => return Err(CoseError::Invalid(CoseField::ContentType)),
+                });
             }
             KID => {
-                let type_info = decoder.kernel().typeinfo()?;
-                match type_info.0 {
-                    Type::Bytes | Type::Text => {
-                        self.kid = Some(decoder.kernel().raw_data(type_info.1, MAX_BYTES)?);
-                    }
+                self.kid = match decoder.peek()? {
+                    Type::Bytes => Some(decoder.bytes()?),
+                    Type::Text => Some(decoder.text()?.into_bytes()),
                     _ => return Err(CoseError::Invalid(CoseField::Kid)),
                 }
             }
+
             PARTY_U_NONCE | PARTY_V_NONCE => {
-                let nonce = match decoder.bytes() {
-                    Ok(value) => Some(value),
-                    Err(cbor::decoder::DecodeError::UnexpectedType {
-                        datatype: Type::Bool,
-                        ..
-                    }) => None,
-                    Err(_) => {
+                let nonce = match decoder.peek()? {
+                    Type::Bytes => Some(decoder.bytes()?),
+                    Type::Null => {
+                        decoder.null()?;
+                        None
+                    }
+                    _ => {
                         return Err(CoseError::Invalid(if label == PARTY_U_NONCE {
                             CoseField::PartyUNonce
                         } else {
@@ -825,18 +679,24 @@ impl CoseHeader {
 
             COUNTER_SIG | COUNTER_SIG_V2 if !is_counter_sig => {
                 let v1 = label == COUNTER_SIG;
+
+                counter_tag(decoder, v1)?;
                 let n = decoder.array()?;
-                let (count, first_ph) = match decoder.bytes() {
-                    Ok(ph) if n == 3 => (1, ph),
-                    Err(cbor::decoder::DecodeError::UnexpectedType {
-                        datatype: Type::Array,
-                        info: 3,
-                    }) => (n, decoder.bytes()?),
+                let (count, first_ph) = match decoder.peek()? {
+                    Type::Bytes if n == 3 => (1, decoder.bytes()?),
+                    Type::Array | Type::Tag => {
+                        counter_tag(decoder, v1)?;
+                        if decoder.array()? != 3 {
+                            return Err(CoseError::InvalidCoseStructure);
+                        }
+                        (n, decoder.bytes()?)
+                    }
                     _ => return Err(CoseError::InvalidCoseStructure),
                 };
                 self.push_counter_sig(decoder, first_ph, v1)?;
 
                 for _ in 1..count {
+                    counter_tag(decoder, v1)?;
                     if decoder.array()? != 3 {
                         return Err(CoseError::InvalidCoseStructure);
                     }
@@ -852,15 +712,146 @@ impl CoseHeader {
         Ok(())
     }
 
-    /// Returns the counter signatures indices on the message with the provided key ID `kid`.
-    ///
-    /// Key IDs are not unique, so multiple counter signatures can match.
-    pub fn counter_indices(&self, kid: &[u8]) -> Vec<usize> {
-        self.counters
+    fn check_repeated_sender_key(&self, label: i32) -> CoseResult {
+        let fail = SENDER_KEY_LABELS
             .iter()
-            .enumerate()
-            .filter(|(_, agent)| agent.header.kid.as_deref() == Some(kid))
-            .map(|(i, _)| i)
-            .collect()
+            .any(|&other| other != label && self.labels_found.contains(&other));
+        if fail {
+            return Err(CoseError::MultipleSenderKeys);
+        }
+        Ok(())
     }
+
+    fn push_counter_sig(
+        &mut self,
+        decoder: &mut Decoder,
+        ph_bstr: Vec<u8>,
+        v1: bool,
+    ) -> CoseResult {
+        let mut counter = CoseAgent::new_counter_sig();
+        counter.v1 = v1;
+        counter.ph_bstr = ph_bstr;
+        counter.decode(decoder)?;
+        self.counters.push(counter);
+        Ok(())
+    }
+
+    fn bstr_field(&mut self, label: i32) -> Option<(&mut Option<Vec<u8>>, CoseField)> {
+        Some(match label {
+            KID => (&mut self.kid, CoseField::Kid),
+            IV => (&mut self.iv, CoseField::Iv),
+            PARTIAL_IV => (&mut self.partial_iv, CoseField::PartialIv),
+            SALT => (&mut self.salt, CoseField::Salt),
+            PARTY_U_IDENTITY => (&mut self.party_u_identity, CoseField::PartyUIdentity),
+            PARTY_U_NONCE => (&mut self.party_u_nonce, CoseField::PartyUNonce),
+            PARTY_U_OTHER => (&mut self.party_u_other, CoseField::PartyUOther),
+            PARTY_V_IDENTITY => (&mut self.party_v_identity, CoseField::PartyVIdentity),
+            PARTY_V_NONCE => (&mut self.party_v_nonce, CoseField::PartyVNonce),
+            PARTY_V_OTHER => (&mut self.party_v_other, CoseField::PartyVOther),
+            STATIC_KEY_ID => (&mut self.static_kid, CoseField::StaticKid),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn remove_label(&mut self, label: i32) {
+        self.unprotected.retain(|&x| x != label);
+        self.protected.retain(|&x| x != label);
+        self.crit.retain(|&x| x != label);
+    }
+
+    fn track_label(&mut self, label: i32) -> CoseResult {
+        if self.labels_found.contains(&label) {
+            return Err(CoseError::DuplicateLabel(label));
+        };
+        self.labels_found.push(label);
+        Ok(())
+    }
+}
+
+fn counter_tag(decoder: &mut Decoder, v1: bool) -> CoseResult {
+    if decoder.peek()? == Type::Tag && (v1 || decoder.tag()? != 19) {
+        return Err(CoseError::Invalid(CoseField::CounterSignature));
+    }
+    Ok(())
+}
+
+fn counter_label(counter: &CoseAgent) -> i32 {
+    if counter.v1 {
+        COUNTER_SIG
+    } else {
+        COUNTER_SIG_V2
+    }
+}
+
+fn encode_x5(encoder: &mut Encoder, certs: &[Vec<u8>], is_chain: bool) -> CoseResult {
+    match certs {
+        [] => return Err(CoseError::EmptyX5),
+        [cert] => encoder.bytes(cert),
+        _ => {
+            if is_chain {
+                verify_chain(certs)?;
+            }
+            encoder.array(certs.len());
+            for cert in certs {
+                encoder.bytes(cert);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_x5(
+    decoder: &mut Decoder,
+    is_chain: bool,
+    field: CoseField,
+) -> CoseResultWithRet<Vec<Vec<u8>>> {
+    match decoder.peek()? {
+        Type::Array => {
+            let len = decoder.array()?;
+            if len < 2 {
+                return Err(CoseError::Invalid(field));
+            }
+            let certs = (0..len)
+                .map(|_| decoder.bytes())
+                .collect::<Result<Vec<Vec<u8>>, _>>()?;
+            if is_chain {
+                verify_chain(&certs)?;
+            }
+            Ok(certs)
+        }
+
+        Type::Bytes => Ok(vec![decoder.bytes()?]),
+        _ => Err(CoseError::Invalid(field)),
+    }
+}
+
+fn encode_x5t(
+    encoder: &mut Encoder,
+    thumbprint: &[u8],
+    alg: i32,
+    chain: Option<&[Vec<u8>]>,
+) -> CoseResult {
+    if let Some(l) = chain.and_then(|c| c.first()) {
+        verify_thumbprint(l, thumbprint, &alg)?;
+    }
+    encoder.array(2);
+    encoder.i32(alg);
+    encoder.bytes(thumbprint);
+    Ok(())
+}
+
+fn decode_x5t(
+    decoder: &mut Decoder,
+    chain: Option<&[Vec<u8>]>,
+    field: CoseField,
+) -> CoseResultWithRet<(i32, Vec<u8>)> {
+    if decoder.array()? != 2 {
+        return Err(CoseError::Invalid(field));
+    }
+    let alg = text_int_to_id(decoder, get_alg_id)?;
+    let thumbprint = decoder.bytes()?;
+    if let Some(l) = chain.and_then(|c| c.first()) {
+        verify_thumbprint(l, &thumbprint, &alg)?;
+    }
+    Ok((alg, thumbprint))
 }

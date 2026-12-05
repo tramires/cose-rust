@@ -22,5 +22,6 @@ pub mod message;
 
 pub mod errors;
 
+pub(crate) mod cbor;
 pub(crate) mod common;
 pub(crate) mod cose_struct;

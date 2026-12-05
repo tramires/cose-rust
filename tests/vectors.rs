@@ -102,7 +102,7 @@ struct Keys {
 }
 
 #[test]
-#[ignore = "(needs EXAMPLE_DIR)"]
+#[ignore = "(needs EXAMPLES_DIR)"]
 fn encode_examples() {
     run_examples(
         encode_vector,
@@ -116,7 +116,7 @@ fn encode_examples() {
 }
 
 #[test]
-#[ignore = "(needs EXAMPLE_DIR)"]
+#[ignore = "(needs EXAMPLES_DIR)"]
 fn decode_examples() {
     run_examples(
         decode_vector,
@@ -435,7 +435,7 @@ fn encode(input: &Value) -> Result<Vec<u8>, Outcome> {
         for json in agents_j {
             // build the agent and get the pending kid
             let (agent, kid) = build_agent(json, &rng, base_iv.clone())?;
-            msg.add_agent(agent).map_err(fail)?;
+            msg.add_agent(agent);
             pending.push(kid);
         }
     };

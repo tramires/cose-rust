@@ -18,7 +18,7 @@ use openssl::rsa::{Padding, Rsa};
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 use openssl::stack::Stack;
 use openssl::symm::{decrypt_aead, encrypt as encr, encrypt_aead, Cipher};
-use openssl::x509::{store::X509StoreBuilder, X509StoreContext, X509};
+use openssl::x509::{store::X509StoreBuilder, verify::X509VerifyFlags, X509StoreContext, X509};
 
 // Signing algotihtms
 pub const ES256: i32 = -7;
@@ -167,7 +167,7 @@ pub(crate) const ALG_NAMES: &[(&str, i32)] = &[
     ("ES256", ES256),
     ("ES384", ES384),
     ("ES512", ES512),
-    ("EDDSA", EDDSA),
+    ("EdDSA", EDDSA),
     ("PS256", PS256),
     ("PS384", PS384),
     ("PS512", PS512),
@@ -220,6 +220,34 @@ pub(crate) fn is_ecdh(alg: i32) -> bool {
     ECDH_H.contains(&alg) || ECDH_A.contains(&alg)
 }
 
+pub(crate) fn rsa_private_der(
+    [n, e, d, p, q, dp, dq, qi]: [&[u8]; 8],
+    other: Option<&[Vec<Vec<u8>>]>,
+) -> CoseResultWithRet<Vec<u8>> {
+    if other.is_some() {
+        return Err(CoseError::Invalid(CoseField::OtherPrimes)); // OpenSSL bindings: no multi-prime
+    }
+    let bn = BigNum::from_slice;
+    Ok(Rsa::from_private_components(
+        bn(n)?,
+        bn(e)?,
+        bn(d)?,
+        bn(p)?,
+        bn(q)?,
+        bn(dp)?,
+        bn(dq)?,
+        bn(qi)?,
+    )?
+    .private_key_to_der()?)
+}
+
+pub(crate) fn rsa_public_der(n: &[u8], e: &[u8]) -> CoseResultWithRet<Vec<u8>> {
+    Ok(
+        Rsa::from_public_components(BigNum::from_slice(n)?, BigNum::from_slice(e)?)?
+            .public_key_to_der()?,
+    )
+}
+
 fn ec_group(crv: i32) -> CoseResultWithRet<EcGroup> {
     let nid = match crv {
         keys::P_256 => Nid::X9_62_PRIME256V1,
@@ -250,6 +278,14 @@ fn digests(alg: i32) -> CoseResultWithRet<(MessageDigest, &'static MdRef)> {
     })
 }
 
+fn require_crv(crv: Option<i32>, allowed: &[i32]) -> CoseResultWithRet<i32> {
+    let crv = crv.ok_or(CoseError::Missing(CoseField::Crv))?;
+    if !allowed.contains(&crv) {
+        return Err(CoseError::Invalid(CoseField::Crv));
+    }
+    Ok(crv)
+}
+
 pub(crate) fn sign(
     alg: i32,
     crv: Option<i32>,
@@ -259,7 +295,7 @@ pub(crate) fn sign(
     if alg == EDDSA {
         let key = PKey::private_key_from_raw_bytes(
             key,
-            okp_id(crv.ok_or(CoseError::Missing(CoseField::Crv))?)?,
+            okp_id(require_crv(crv, &[keys::ED25519, keys::ED448])?)?,
         )?;
         return Ok(Signer::new_without_digest(&key)?.sign_oneshot_to_vec(content)?);
     }
@@ -273,10 +309,9 @@ pub(crate) fn sign(
         signer.update(&content)?;
         return Ok(signer.sign_to_vec()?);
     }
-    let group = ec_group(if alg == ES256K {
-        keys::SECP256K1
-    } else {
-        crv.ok_or(CoseError::Missing(CoseField::Crv))?
+    let group = ec_group(match alg {
+        ES256K => require_crv(crv, &[keys::SECP256K1])?,
+        _ => require_crv(crv, &[keys::P_256, keys::P_384, keys::P_521])?,
     })?;
 
     let number = BigNum::from_slice(key.as_slice())?;
@@ -308,7 +343,7 @@ pub(crate) fn verify(
     if alg == EDDSA {
         let key = PKey::public_key_from_raw_bytes(
             key,
-            okp_id(crv.ok_or(CoseError::Missing(CoseField::Crv))?)?,
+            okp_id(require_crv(crv, &[keys::ED25519, keys::ED448])?)?,
         )?;
         return Ok(Verifier::new_without_digest(&key)?.verify_oneshot(signature, content)?);
     }
@@ -322,10 +357,9 @@ pub(crate) fn verify(
         verifier.update(&content)?;
         return Ok(verifier.verify(&signature)?);
     }
-    let group = ec_group(if alg == ES256K {
-        keys::SECP256K1
-    } else {
-        crv.ok_or(CoseError::Missing(CoseField::Crv))?
+    let group = ec_group(match alg {
+        ES256K => require_crv(crv, &[keys::SECP256K1])?,
+        _ => require_crv(crv, &[keys::P_256, keys::P_384, keys::P_521])?,
     })?;
     let mut ctx = BigNumContext::new()?;
     let point = EcPoint::from_bytes(&group, key, &mut ctx)?;
@@ -520,7 +554,7 @@ pub(crate) fn aes_key_wrap(
     cek: &Vec<u8>,
 ) -> CoseResultWithRet<Vec<u8>> {
     let aes_key = AesKey::new_encrypt(&key).map_err(|_| CoseError::KeyWrap)?;
-    let mut wrapped = vec![0u8; (size + 8).into()];
+    let mut wrapped = vec![0u8; size + 8];
     wrap_key(&aes_key, None, &mut wrapped, cek).map_err(|_| CoseError::KeyWrap)?;
     Ok(wrapped)
 }
@@ -579,12 +613,11 @@ pub(crate) fn rsa_oaep_dec(
 }
 
 pub(crate) fn thumbprint(cert: &[u8], alg: &i32) -> CoseResultWithRet<Vec<u8>> {
-    if *alg == SHA_256 {
-        let digest = hash(MessageDigest::sha256(), cert)?;
-        Ok(digest.to_vec())
-    } else {
-        Err(CoseError::Invalid(CoseField::Alg))
+    if *alg != SHA_256 {
+        return Err(CoseError::Invalid(CoseField::Alg));
     }
+    let digest = hash(MessageDigest::sha256(), cert)?;
+    Ok(digest.to_vec())
 }
 
 pub(crate) fn verify_thumbprint(cert: &[u8], expected: &[u8], alg: &i32) -> CoseResult {
@@ -596,15 +629,15 @@ pub(crate) fn verify_thumbprint(cert: &[u8], expected: &[u8], alg: &i32) -> Cose
 
 pub(crate) fn verify_chain(chain: &[Vec<u8>]) -> CoseResult {
     let stack = Stack::new()?;
-    for i in (1..chain.len()).rev() {
-        let cert = X509::from_der(&chain[i])?;
-        let to_ver = X509::from_der(&chain[i - 1])?;
+    for pair in chain.windows(2) {
+        let cert = X509::from_der(&pair[0])?;
         let mut store_bldr = X509StoreBuilder::new()?;
-        store_bldr.add_cert(cert)?;
+        store_bldr.add_cert(X509::from_der(&pair[1])?)?;
+        store_bldr.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
         let store = store_bldr.build();
         let mut context = X509StoreContext::new()?;
 
-        if !context.init(&store, &to_ver, &stack, |c| c.verify_cert())? {
+        if !context.init(&store, &cert, &stack, |c| c.verify_cert())? {
             return Err(CoseError::Invalid(CoseField::KeyChain));
         }
     }

@@ -1,10 +1,8 @@
 #![doc = include_str!("../docs/keys.md")]
-use crate::common::{get_alg_id, get_crv_id, get_key_op_id, get_kty_id, text_int_to_id, MAX_BYTES};
+use crate::algs::{rsa_private_der, rsa_public_der};
+use crate::cbor::{Decoder, Encoder, Type};
+use crate::common::{get_alg_id, get_crv_id, get_key_op_id, get_kty_id, required, text_int_to_id};
 use crate::errors::{CoseError, CoseField, CoseResult, CoseResultWithRet};
-use cbor::{types::Type, Config, Decoder, Encoder};
-use openssl::bn::BigNum;
-use openssl::rsa::Rsa;
-use std::io::Cursor;
 
 pub(crate) const ECDH_KTY: [i32; 2] = [OKP, EC2];
 
@@ -74,13 +72,13 @@ pub(crate) const KEY_OP_NAMES: &[(&str, i32)] = &[
 
 //CURVES
 pub const P_256: i32 = 1;
-pub const SECP256K1: i32 = 8;
 pub const P_384: i32 = 2;
 pub const P_521: i32 = 3;
 pub const X25519: i32 = 4;
 pub const X448: i32 = 5;
 pub const ED25519: i32 = 6;
 pub const ED448: i32 = 7;
+pub const SECP256K1: i32 = 8;
 pub(crate) const EC2_CRVS: [i32; 4] = [P_256, P_384, P_521, SECP256K1];
 pub(crate) const CURVE_NAMES: &[(&str, i32)] = &[
     ("P-256", P_256),
@@ -92,20 +90,6 @@ pub(crate) const CURVE_NAMES: &[(&str, i32)] = &[
     ("Ed448", ED448),
     ("secp256k1", SECP256K1),
 ];
-
-fn require(fields: &[(&Option<Vec<u8>>, CoseField)]) -> CoseResult {
-    match fields.iter().find(|(v, _)| v.is_none()) {
-        Some((_, f)) => Err(CoseError::Missing(*f)),
-        None => Ok(()),
-    }
-}
-
-fn not_allowed(fields: &[(&Option<Vec<u8>>, CoseField)]) -> CoseResult {
-    match fields.iter().find(|(v, _)| v.is_some()) {
-        Some((_, f)) => Err(CoseError::Invalid(*f)),
-        None => Ok(()),
-    }
-}
 
 /// cose-key structure.
 #[derive(Clone, Default)]
@@ -190,15 +174,6 @@ impl CoseKey {
         qinv -> Option<&[u8]>,
         /// RSA other primes information, (r_i, d_i, t_i).
         other -> Option<&[Vec<Vec<u8>>]>,
-    }
-
-    fn reg_label(&mut self, label: i32) {
-        self.used.retain(|&x| x != label);
-        self.used.push(label);
-    }
-
-    pub(crate) fn remove_label(&mut self, label: i32) {
-        self.used.retain(|&x| x != label);
     }
 
     /// Sets the algorithm identifier
@@ -328,6 +303,197 @@ impl CoseKey {
         self.other = Some(other.into());
     }
 
+    fn reg_label(&mut self, label: i32) {
+        self.used.retain(|&x| x != label);
+        self.used.push(label);
+    }
+
+    pub(crate) fn remove_label(&mut self, label: i32) {
+        self.used.retain(|&x| x != label);
+    }
+
+    /// Encodes the cose-Key.
+    pub fn encode(&mut self) -> CoseResult {
+        let mut e = Encoder::new();
+        if self.alg.is_some() {
+            self.verify_kty()?;
+        } else {
+            self.verify_curve()?;
+        }
+        self.encode_key(&mut e)?;
+        self.bytes = e.into_bytes();
+        Ok(())
+    }
+
+    /// Decodes the cose-Key.
+    pub fn decode(&mut self) -> CoseResult {
+        let mut d = Decoder::new(self.bytes.clone());
+        self.decode_key(&mut d)?;
+        if self.alg.is_some() {
+            self.verify_kty()?;
+        } else {
+            self.verify_curve()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_key(&self, e: &mut Encoder) -> CoseResult {
+        let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
+        self.verify_key_ops()?;
+        let rsa = kty == RSA;
+        e.object(self.used.len());
+        for &label in &self.used {
+            e.i32(label);
+            match (label, self.crv, self.y_parity) {
+                (KTY, ..) => e.i32(kty),
+                (ALG, ..) => e.i32(self.alg.ok_or(CoseError::Missing(CoseField::Alg))?),
+                (CRV_K, Some(crv), _) => e.i32(crv),
+                (Y, _, Some(parity)) if !rsa => e.bool(parity),
+                (KEY_OPS, ..) => {
+                    e.array(self.key_ops.len());
+                    for ko in &self.key_ops {
+                        e.i32(*ko);
+                    }
+                }
+                (OTHER, ..) => {
+                    let other = self
+                        .other
+                        .as_ref()
+                        .ok_or(CoseError::Missing(CoseField::OtherPrimes))?;
+                    e.array(other.len());
+                    for v in other {
+                        let [r, d, t] = v.as_slice() else {
+                            return Err(CoseError::Invalid(CoseField::OtherPrimes));
+                        };
+                        e.object(3);
+                        e.i32(RI);
+                        e.bytes(r);
+                        e.i32(DI);
+                        e.bytes(d);
+                        e.i32(TI);
+                        e.bytes(t);
+                    }
+                }
+                _ => {
+                    let (field, name) = match (label, rsa) {
+                        (KID, _) => (&self.kid, CoseField::Kid),
+                        (BASE_IV, _) => (&self.base_iv, CoseField::BaseIv),
+                        (CRV_K, true) => (&self.n, CoseField::N),
+                        (CRV_K, false) => (&self.k, CoseField::K),
+                        (X, true) => (&self.e, CoseField::E),
+                        (X, false) => (&self.x, CoseField::X),
+                        (Y, true) => (&self.rsa_d, CoseField::RsaD),
+                        (Y, false) => (&self.y, CoseField::Y),
+                        (D, true) => (&self.p, CoseField::P),
+                        (D, false) => (&self.d, CoseField::D),
+                        (Q, _) => (&self.q, CoseField::Q),
+                        (DP, _) => (&self.dp, CoseField::DP),
+                        (DQ, _) => (&self.dq, CoseField::DQ),
+                        (QINV, _) => (&self.qinv, CoseField::QInv),
+                        _ => return Err(CoseError::InvalidLabel(label)),
+                    };
+                    e.bytes(field.as_deref().ok_or(CoseError::Missing(name))?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_key(&mut self, d: &mut Decoder) -> CoseResult {
+        let mut label: i32;
+        self.used.clear();
+        for _ in 0..d.object()? {
+            label = d.i32()?;
+            if self.used.contains(&label) {
+                return Err(CoseError::DuplicateLabel(label));
+            }
+            match label {
+                KTY => self.kty = Some(text_int_to_id(d, get_kty_id)?),
+                ALG => self.alg = Some(text_int_to_id(d, get_alg_id)?),
+                KID => self.kid = Some(d.bytes()?),
+                KEY_OPS => {
+                    self.key_ops = (0..d.array()?)
+                        .map(|_| text_int_to_id(d, get_key_op_id))
+                        .collect::<CoseResultWithRet<_>>()?;
+                }
+                BASE_IV => self.base_iv = Some(d.bytes()?),
+                CRV_K => match d.peek()? {
+                    Type::Bytes => self.k = Some(d.bytes()?),
+                    Type::Text | Type::UInt | Type::NInt => {
+                        self.crv = Some(text_int_to_id(d, get_crv_id)?)
+                    }
+                    _ => return Err(CoseError::Invalid(CoseField::CrvK)),
+                },
+
+                X => self.x = Some(d.bytes()?),
+                Y => match d.peek()? {
+                    Type::Bytes => self.y = Some(d.bytes()?),
+                    Type::Bool => self.y_parity = Some(d.bool()?),
+                    _ => return Err(CoseError::Invalid(CoseField::Y)),
+                },
+                D => self.d = Some(d.bytes()?),
+                Q => self.q = Some(d.bytes()?),
+                DP => self.dp = Some(d.bytes()?),
+                DQ => self.dq = Some(d.bytes()?),
+                QINV => self.qinv = Some(d.bytes()?),
+                OTHER => {
+                    let mut other = Vec::new();
+                    for _ in 0..d.array()? {
+                        if d.object()? != 3 {
+                            return Err(CoseError::Invalid(CoseField::OtherPrimes));
+                        }
+                        let mut ri = Vec::new();
+                        let mut di = Vec::new();
+                        let mut ti = Vec::new();
+
+                        for _ in 0..3 {
+                            let other_label = d.i32()?;
+                            if other_label == RI {
+                                ri = d.bytes()?;
+                            } else if other_label == DI {
+                                di = d.bytes()?;
+                            } else if other_label == TI {
+                                ti = d.bytes()?;
+                            } else {
+                                return Err(CoseError::Invalid(CoseField::OtherPrimes));
+                            }
+                        }
+                        other.push([ri, di, ti].to_vec());
+                    }
+                    self.other = Some(other);
+                }
+                _ => {
+                    return Err(CoseError::InvalidLabel(label));
+                }
+            }
+            self.used.push(label);
+        }
+        if self.kty.ok_or(CoseError::Missing(CoseField::Kty))? == RSA {
+            if self.k.is_some() {
+                self.n = self.k.take();
+            }
+            if self.x.is_some() {
+                self.e = self.x.take();
+            }
+            if self.y.is_some() {
+                self.rsa_d = self.y.take();
+            }
+            if self.d.is_some() {
+                self.p = self.d.take();
+            }
+        }
+        self.verify_key_ops()?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_kty(&self) -> CoseResult {
+        if !KTY_ALL.contains(&self.kty.ok_or(CoseError::Missing(CoseField::Kty))?) {
+            return Err(CoseError::Invalid(CoseField::Kty));
+        }
+        self.verify_curve()?;
+        Ok(())
+    }
+
     pub(crate) fn verify_curve(&self) -> CoseResult {
         let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
         if kty == SYMMETRIC || kty == RSA {
@@ -342,27 +508,6 @@ impl CoseKey {
         } else {
             Err(CoseError::Invalid(CoseField::Crv))
         }
-    }
-
-    pub(crate) fn verify_kty(&self) -> CoseResult {
-        if !KTY_ALL.contains(&self.kty.ok_or(CoseError::Missing(CoseField::Kty))?) {
-            return Err(CoseError::Invalid(CoseField::Kty));
-        }
-        self.verify_curve()?;
-        Ok(())
-    }
-
-    /// Encodes the cose-Key.
-    pub fn encode(&mut self) -> CoseResult {
-        let mut e = Encoder::new(Vec::new());
-        if self.alg.is_some() {
-            self.verify_kty()?;
-        } else {
-            self.verify_curve()?;
-        }
-        self.encode_key(&mut e)?;
-        self.bytes = e.into_writer();
-        Ok(())
     }
 
     pub(crate) fn verify_key_ops(&self) -> CoseResult {
@@ -441,172 +586,6 @@ impl CoseKey {
         Ok(())
     }
 
-    pub(crate) fn encode_key(&self, e: &mut Encoder<Vec<u8>>) -> CoseResult {
-        let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
-        self.verify_key_ops()?;
-        let rsa = kty == RSA;
-        e.object(self.used.len())?;
-        for &label in &self.used {
-            e.i32(label)?;
-            match (label, self.crv, self.y_parity) {
-                (KTY, ..) => e.i32(kty)?,
-                (ALG, ..) => e.i32(self.alg.ok_or(CoseError::Missing(CoseField::Alg))?)?,
-                (CRV_K, Some(crv), _) => e.i32(crv)?,
-                (Y, _, Some(parity)) if !rsa => e.bool(parity)?,
-                (KEY_OPS, ..) => {
-                    e.array(self.key_ops.len())?;
-                    for ko in &self.key_ops {
-                        e.i32(*ko)?;
-                    }
-                }
-                (OTHER, ..) => {
-                    let other = self
-                        .other
-                        .as_ref()
-                        .ok_or(CoseError::Missing(CoseField::OtherPrimes))?;
-                    e.array(other.len())?;
-                    for v in other {
-                        let [r, d, t] = v.as_slice() else {
-                            return Err(CoseError::Invalid(CoseField::OtherPrimes));
-                        };
-                        e.object(3)?;
-                        e.i32(RI)?;
-                        e.bytes(r)?;
-                        e.i32(DI)?;
-                        e.bytes(d)?;
-                        e.i32(TI)?;
-                        e.bytes(t)?;
-                    }
-                }
-                _ => {
-                    let (field, name) = match (label, rsa) {
-                        (KID, _) => (&self.kid, CoseField::Kid),
-                        (BASE_IV, _) => (&self.base_iv, CoseField::BaseIv),
-                        (CRV_K, true) => (&self.n, CoseField::N),
-                        (CRV_K, false) => (&self.k, CoseField::K),
-                        (X, true) => (&self.e, CoseField::E),
-                        (X, false) => (&self.x, CoseField::X),
-                        (Y, true) => (&self.rsa_d, CoseField::RsaD),
-                        (Y, false) => (&self.y, CoseField::Y),
-                        (D, true) => (&self.p, CoseField::P),
-                        (D, false) => (&self.d, CoseField::D),
-                        (Q, _) => (&self.q, CoseField::Q),
-                        (DP, _) => (&self.dp, CoseField::DP),
-                        (DQ, _) => (&self.dq, CoseField::DQ),
-                        (QINV, _) => (&self.qinv, CoseField::QInv),
-                        _ => return Err(CoseError::InvalidLabel(label)),
-                    };
-                    e.bytes(field.as_deref().ok_or(CoseError::Missing(name))?)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Decodes the cose-Key.
-    pub fn decode(&mut self) -> CoseResult {
-        let mut d = Decoder::new(Config::default(), Cursor::new(self.bytes.clone()));
-        self.decode_key(&mut d)?;
-        if self.alg.is_some() {
-            self.verify_kty()?;
-        } else {
-            self.verify_curve()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn decode_key(&mut self, d: &mut Decoder<Cursor<Vec<u8>>>) -> CoseResult {
-        let mut label: i32;
-        self.used.clear();
-        for _ in 0..d.object()? {
-            label = d.i32()?;
-            if self.used.contains(&label) {
-                return Err(CoseError::DuplicateLabel(label));
-            }
-            match label {
-                KTY => self.kty = Some(text_int_to_id(d, None, get_kty_id)?),
-                ALG => self.alg = Some(text_int_to_id(d, None, get_alg_id)?),
-                KID => self.kid = Some(d.bytes()?),
-                KEY_OPS => {
-                    self.key_ops = (0..d.array()?)
-                        .map(|_| text_int_to_id(d, None, get_key_op_id))
-                        .collect::<CoseResultWithRet<_>>()?;
-                }
-                BASE_IV => self.base_iv = Some(d.bytes()?),
-                CRV_K => {
-                    let t = d.kernel().typeinfo()?;
-                    if t.0 == Type::Bytes {
-                        self.k = Some(d.kernel().raw_data(t.1, MAX_BYTES)?);
-                    } else {
-                        self.crv = Some(text_int_to_id(d, Some(t), get_crv_id)?);
-                    }
-                }
-                X => self.x = Some(d.bytes()?),
-                Y => {
-                    let type_info = d.kernel().typeinfo()?;
-                    if type_info.0 == Type::Bytes {
-                        self.y = Some(d.kernel().raw_data(type_info.1, MAX_BYTES)?);
-                    } else if type_info.0 == Type::Bool {
-                        self.y_parity = Some(d.kernel().bool(&type_info)?);
-                    } else {
-                        return Err(CoseError::InvalidCoseStructure);
-                    }
-                }
-                D => self.d = Some(d.bytes()?),
-                Q => self.q = Some(d.bytes()?),
-                DP => self.dp = Some(d.bytes()?),
-                DQ => self.dq = Some(d.bytes()?),
-                QINV => self.qinv = Some(d.bytes()?),
-                OTHER => {
-                    let mut other = Vec::new();
-                    for _ in 0..d.array()? {
-                        if d.object()? != 3 {
-                            return Err(CoseError::Invalid(CoseField::OtherPrimes));
-                        }
-                        let mut ri = Vec::new();
-                        let mut di = Vec::new();
-                        let mut ti = Vec::new();
-
-                        for _ in 0..3 {
-                            let other_label = d.i32()?;
-                            if other_label == RI {
-                                ri = d.bytes()?;
-                            } else if other_label == DI {
-                                di = d.bytes()?;
-                            } else if other_label == TI {
-                                ti = d.bytes()?;
-                            } else {
-                                return Err(CoseError::Invalid(CoseField::OtherPrimes));
-                            }
-                        }
-                        other.push([ri, di, ti].to_vec());
-                    }
-                    self.other = Some(other);
-                }
-                _ => {
-                    return Err(CoseError::InvalidLabel(label));
-                }
-            }
-            self.used.push(label);
-        }
-        if self.kty.ok_or(CoseError::Missing(CoseField::Kty))? == RSA {
-            if self.k.is_some() {
-                self.n = self.k.take();
-            }
-            if self.x.is_some() {
-                self.e = self.x.take();
-            }
-            if self.y.is_some() {
-                self.rsa_d = self.y.take();
-            }
-            if self.d.is_some() {
-                self.p = self.d.take();
-            }
-        }
-        self.verify_key_ops()?;
-        Ok(())
-    }
-
     pub(crate) fn get_s_key(&self) -> CoseResultWithRet<Vec<u8>> {
         let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
         match kty {
@@ -620,26 +599,19 @@ impl CoseKey {
                 .clone()
                 .filter(|k| !k.is_empty())
                 .ok_or(CoseError::Missing(CoseField::K)),
-            RSA if self.other.is_some() => return Err(CoseError::Invalid(CoseField::OtherPrimes)),
-            RSA => Ok(Rsa::from_private_components(
-                BigNum::from_slice(self.n.as_ref().ok_or(CoseError::Missing(CoseField::N))?)?,
-                BigNum::from_slice(self.e.as_ref().ok_or(CoseError::Missing(CoseField::E))?)?,
-                BigNum::from_slice(
-                    self.rsa_d
-                        .as_ref()
-                        .ok_or(CoseError::Missing(CoseField::RsaD))?,
-                )?,
-                BigNum::from_slice(self.p.as_ref().ok_or(CoseError::Missing(CoseField::P))?)?,
-                BigNum::from_slice(self.q.as_ref().ok_or(CoseError::Missing(CoseField::Q))?)?,
-                BigNum::from_slice(self.dp.as_ref().ok_or(CoseError::Missing(CoseField::DP))?)?,
-                BigNum::from_slice(self.dq.as_ref().ok_or(CoseError::Missing(CoseField::DQ))?)?,
-                BigNum::from_slice(
-                    self.qinv
-                        .as_ref()
-                        .ok_or(CoseError::Missing(CoseField::QInv))?,
-                )?,
-            )?
-            .private_key_to_der()?),
+            RSA => rsa_private_der(
+                [
+                    required_bytes(&self.n, CoseField::N)?,
+                    required_bytes(&self.e, CoseField::E)?,
+                    required_bytes(&self.rsa_d, CoseField::RsaD)?,
+                    required_bytes(&self.p, CoseField::P)?,
+                    required_bytes(&self.q, CoseField::Q)?,
+                    required_bytes(&self.dp, CoseField::DP)?,
+                    required_bytes(&self.dq, CoseField::DQ)?,
+                    required_bytes(&self.qinv, CoseField::QInv)?,
+                ],
+                self.other.as_deref(),
+            ),
             _ => Err(CoseError::Invalid(CoseField::Kty)),
         }
     }
@@ -670,11 +642,10 @@ impl CoseKey {
                 };
                 Ok([&[prefix_bytes], &x[..]].concat())
             }
-            RSA => Ok(Rsa::from_public_components(
-                BigNum::from_slice(self.n.as_ref().ok_or(CoseError::Missing(CoseField::N))?)?,
-                BigNum::from_slice(self.e.as_ref().ok_or(CoseError::Missing(CoseField::E))?)?,
-            )?
-            .public_key_to_der()?),
+            RSA => rsa_public_der(
+                required_bytes(&self.n, CoseField::N)?,
+                required_bytes(&self.e, CoseField::E)?,
+            ),
             _ => Err(CoseError::Invalid(CoseField::Kty)),
         }
     }
@@ -708,12 +679,12 @@ impl CoseKeySet {
         if self.keys.is_empty() {
             return Err(CoseError::MissingKey);
         }
-        let mut e = Encoder::new(Vec::new());
-        e.array(self.keys.len())?;
+        let mut e = Encoder::new();
+        e.array(self.keys.len());
         for key in &self.keys {
             key.encode_key(&mut e)?;
         }
-        self.bytes = e.into_writer();
+        self.bytes = e.into_bytes();
         Ok(())
     }
 
@@ -721,7 +692,7 @@ impl CoseKeySet {
     ///
     /// The COSE encoded bytes of the cose-keySet must be set with the structure attribute bytes beforehand.
     pub fn decode(&mut self) -> CoseResult {
-        let mut d = Decoder::new(Config::default(), Cursor::new(self.bytes.clone()));
+        let mut d = Decoder::new(self.bytes.clone());
         let len = d.array()?;
         if len == 0 {
             return Err(CoseError::MissingKey);
@@ -740,4 +711,22 @@ impl CoseKeySet {
     pub fn get_key(&self, kid: &[u8]) -> Option<&CoseKey> {
         self.keys.iter().find(|key| key.kid.as_deref() == Some(kid))
     }
+}
+
+fn require(fields: &[(&Option<Vec<u8>>, CoseField)]) -> CoseResult {
+    match fields.iter().find(|(v, _)| v.is_none()) {
+        Some((_, f)) => Err(CoseError::Missing(*f)),
+        None => Ok(()),
+    }
+}
+
+fn not_allowed(fields: &[(&Option<Vec<u8>>, CoseField)]) -> CoseResult {
+    match fields.iter().find(|(v, _)| v.is_some()) {
+        Some((_, f)) => Err(CoseError::Invalid(*f)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn required_bytes(field: &Option<Vec<u8>>, name: CoseField) -> CoseResultWithRet<&[u8]> {
+    required(field, name).map(Vec::as_slice)
 }

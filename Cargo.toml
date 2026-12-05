@@ -1,21 +1,20 @@
 [package]
 name = "cose-rust"
-version = "0.2.1"
+version = "0.3.0"
 authors = ["Tiago Ramires"]
 license = "MIT"
-description = "COSE Rust implementation"
+description = "CBOR Object Signing and Encryption (COSE, RFC 9052/9053): signatures, MACs, encryption and key distribution"
 repository = "https://github.com/tramires/cose-rust"
 readme = "README.md"
 keywords = ["cose", "mac", "encryption", "cbor", "signature"]
 categories = ["cryptography", "encoding"]
-edition = "2018"
+edition = "2021"
 rust-version = "1.82"
 
 [lib]
 name = "cose"
 
 [dependencies]
-cbor-codec = "0.7.1"
 openssl = "0.10.81"
 
 [features]

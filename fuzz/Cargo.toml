@@ -1,0 +1,33 @@
+[package]
+name = "cose-rust-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dev-dependencies]
+hex = "0.4.3"
+serde_json = {version="1.0.103", features=["preserve_order"]}
+base64= "0.21.2"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.cose-rust]
+path = ".."
+
+[[bin]]
+name = "decode_message"
+path = "fuzz_targets/decode_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_verify"
+path = "fuzz_targets/decode_verify.rs"
+test = false
+doc = false
+bench = false

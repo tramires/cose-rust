@@ -19,6 +19,8 @@ COSE cryptographically protects a payload with signatures, encryption or MACs, i
 | **Keys** | COSE keys and key sets |
 | **Headers** | X.509 header certificates ([RFC 9360]) and counter signatures ([RFC 9338]) |
 
+Indefinite-length CBOR items are not supported (`Unsupported`).
+
 ## Usage 
 
 ```toml

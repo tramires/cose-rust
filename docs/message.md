@@ -1,4 +1,4 @@
-COSE message [`CoseAgent`](crate::message::CoseMessage).
+COSE message [`CoseMessage`](crate::message::CoseMessage).
 
 
 # Cose-encrypt0 encode and decode
@@ -85,7 +85,7 @@ key.set_d(hex::decode(
 signer1.key(&key)?;
 
 // Add first signer to the cose-sgin message
-sign.add_agent(signer1)?;
+sign.add_agent(signer1);
 
 // Prepare second signer headers
 let mut signer2 = CoseAgent::new();
@@ -103,7 +103,7 @@ key.set_d(hex::decode(
 signer2.key(&key)?;
 
 // Add second signer to the cose-sign message
-sign.add_agent(signer2)?;
+sign.add_agent(signer2);
 
 // Generate signature and encode cose-sign message
 sign.secure_content(None)?;
@@ -218,7 +218,7 @@ key.set_d(hex::decode(
 
 rec.header.set_ephemeral_key(key, Bucket::Protected);
 
-enc.add_agent(rec)?;
+enc.add_agent(rec);
 
 // Generate ciphertext and encode cose-encrypt message
 enc.secure_content(None)?;
