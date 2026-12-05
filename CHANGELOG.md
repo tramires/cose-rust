@@ -23,14 +23,14 @@
 - Text alg `EDDSA` -> `EdDSA`.
 - `null` accepted as PartyU/V nonce and booleans rejected.
 
-### Changed 
+### Changed
 
 - `kid` as text string accepted on decode.
 - Edition 2021.
 
 ## 0.2.1
 
-- Counter signatures require `secure_content` first,
+- Counter signatures require `secure_content` first.
 - Counter methods: same parameter order on messages and agents (`(i, external_aad)`).
 
 ## 0.2.0

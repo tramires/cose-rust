@@ -1,5 +1,3 @@
-use std::convert::TryFrom;
-use std::convert::TryInto;
 use std::str;
 const MAJOR_UINT: u8 = 0 << 5;
 const MAJOR_NINT: u8 = 1 << 5;
@@ -80,7 +78,7 @@ impl Encoder {
         }
     }
 
-    pub fn major_ai(&mut self, major: u8, v: u64) {
+    fn major_ai(&mut self, major: u8, v: u64) {
         match v {
             0..=23 => self.encoded.push(major | v as u8),
             24..=0xff => self.encoded.extend_from_slice(&[major | 24, v as u8]),
@@ -174,7 +172,7 @@ impl Decoder {
             .ok_or(Error::Eof)
     }
 
-    pub fn major_ai(&mut self, major: u8) -> Result<u64, Error> {
+    fn major_ai(&mut self, major: u8) -> Result<u64, Error> {
         let byte = *self.encoded.get(self.index).ok_or(Error::Eof)?;
         if byte & 0b111_00000 != major {
             return Err(Error::UnexpectedType(Type::of(byte)));
