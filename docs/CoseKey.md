@@ -10,7 +10,7 @@ A key only needs the components its use requires.
 | RSA ([RFC 8230](https://www.rfc-editor.org/rfc/rfc8230)) | `n`, `e` | | `d`, `p`, `q`, `dp`, `dq`, `qinv` |
 
 The OpenSSL key is built on first use and kept while the `CoseKey` (or a message using it) lives;
-setting any components rebuilds it.
+setting any component rebuilds it.
 
 # Key operations
 
