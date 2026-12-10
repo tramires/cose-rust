@@ -4,7 +4,7 @@
 
 ### Breaking
 
-- Key material is validated at `key()`: an invalid component, or a multi-prime RSA private key (unsupported), now fails there even if the operation would not use it;
+- Key material is validated at `key()`: an invalid component, or a multi-prime RSA private key (unsupported), now fails there even if the operation would not use it.
 
 ### Fixed
 
