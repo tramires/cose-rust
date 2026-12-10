@@ -11,7 +11,7 @@ use openssl::ecdsa::EcdsaSig;
 use openssl::hash::{hash, MessageDigest};
 use openssl::md::{Md, MdRef};
 use openssl::nid::Nid;
-use openssl::pkey::{Id, PKey};
+use openssl::pkey::{Id, PKey, Private, Public};
 use openssl::pkey_ctx::{NonceType, PkeyCtx};
 use openssl::rand::rand_bytes;
 use openssl::rsa::{Padding, Rsa};
@@ -220,6 +220,68 @@ pub(crate) fn is_ecdh(alg: i32) -> bool {
     ECDH_H.contains(&alg) || ECDH_A.contains(&alg)
 }
 
+fn ec_size(crv: i32) -> usize {
+    match crv {
+        keys::P_384 => 48,
+        keys::P_521 => 66,
+        _ => 32,
+    }
+}
+
+pub(crate) fn import_private(
+    kty: i32,
+    crv: Option<i32>,
+    key: &[u8],
+    public: Option<&[u8]>,
+) -> CoseResultWithRet<PKey<Private>> {
+    let crv = || crv.ok_or(CoseError::Missing(CoseField::Crv));
+    Ok(match kty {
+        keys::RSA => PKey::from_rsa(Rsa::private_key_from_der(key)?)?,
+        keys::EC2 => {
+            let group = ec_group(crv()?)?;
+            let d = BigNum::from_slice(key)?;
+            let mut ctx = BigNumContext::new()?;
+            let point = match public {
+                Some(p) => EcPoint::from_bytes(&group, p, &mut ctx)?,
+                None => {
+                    let mut p = EcPoint::new(&group)?;
+                    p.mul_generator2(&group, &d, &mut ctx)?;
+                    p
+                }
+            };
+            PKey::from_ec_key(EcKey::from_private_components(&group, &d, &point)?)?
+        }
+        keys::OKP => PKey::private_key_from_raw_bytes(key, okp_id(crv()?)?)?,
+        _ => return Err(CoseError::Invalid(CoseField::Kty)),
+    })
+}
+
+pub(crate) fn import_public(
+    kty: i32,
+    crv: Option<i32>,
+    key: &[u8],
+) -> CoseResultWithRet<PKey<Public>> {
+    let crv = || crv.ok_or(CoseError::Missing(CoseField::Crv));
+    Ok(match kty {
+        keys::RSA => PKey::from_rsa(Rsa::public_key_from_der(key)?)?,
+        keys::EC2 => {
+            let group = ec_group(crv()?)?;
+            let mut ctx = BigNumContext::new()?;
+            let point = EcPoint::from_bytes(&group, key, &mut ctx)?;
+            PKey::from_ec_key(EcKey::from_public_key(&group, &point)?)?
+        }
+        keys::OKP => PKey::public_key_from_raw_bytes(key, okp_id(crv()?)?)?,
+        _ => return Err(CoseError::Invalid(CoseField::Kty)),
+    })
+}
+
+pub(crate) fn import_cert(cert: &[u8]) -> CoseResultWithRet<PKey<Public>> {
+    Ok(X509::from_der(cert)?.public_key()?)
+}
+pub(crate) fn import_der(key: &[u8]) -> CoseResultWithRet<PKey<Private>> {
+    Ok(PKey::private_key_from_der(key)?)
+}
+
 pub(crate) fn rsa_private_der(
     [n, e, d, p, q, dp, dq, qi]: [&[u8]; 8],
     other: Option<&[Vec<Vec<u8>>]>,
@@ -289,38 +351,29 @@ fn require_crv(crv: Option<i32>, allowed: &[i32]) -> CoseResultWithRet<i32> {
 pub(crate) fn sign(
     alg: i32,
     crv: Option<i32>,
-    key: &Vec<u8>,
+    key: &PKey<Private>,
     content: &Vec<u8>,
 ) -> CoseResultWithRet<Vec<u8>> {
     if alg == EDDSA {
-        let key = PKey::private_key_from_raw_bytes(
-            key,
-            okp_id(require_crv(crv, &[keys::ED25519, keys::ED448])?)?,
-        )?;
-        return Ok(Signer::new_without_digest(&key)?.sign_oneshot_to_vec(content)?);
+        require_crv(crv, &[keys::ED25519, keys::ED448])?;
+        return Ok(Signer::new_without_digest(key)?.sign_oneshot_to_vec(content)?);
     }
 
     let (message_digest, md) = digests(alg)?;
     if matches!(alg, PS256 | PS384 | PS512) {
-        let key = PKey::from_rsa(Rsa::private_key_from_der(key)?)?;
-        let mut signer = Signer::new(message_digest, &key)?;
+        let mut signer = Signer::new(message_digest, key)?;
         signer.set_rsa_padding(Padding::PKCS1_PSS)?;
         signer.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
         signer.update(&content)?;
         return Ok(signer.sign_to_vec()?);
     }
-    let group = ec_group(match alg {
+    let crv = match alg {
         ES256K => require_crv(crv, &[keys::SECP256K1])?,
         _ => require_crv(crv, &[keys::P_256, keys::P_384, keys::P_521])?,
-    })?;
-
-    let number = BigNum::from_slice(key.as_slice())?;
-    let point = EcPoint::new(&group)?;
-    let ec_key = EcKey::from_private_components(&group, &number, &point)?;
-    let final_key = PKey::from_ec_key(ec_key)?;
+    };
 
     let hashed_input = hash(message_digest, content.as_slice())?;
-    let mut ctx = PkeyCtx::new(&final_key)?;
+    let mut ctx = PkeyCtx::new(key)?;
     ctx.sign_init()?;
     ctx.set_signature_md(md)?;
     ctx.set_nonce_type(NonceType::DETERMINISTIC_K)?;
@@ -328,45 +381,36 @@ pub(crate) fn sign(
     ctx.sign_to_vec(&hashed_input, &mut der)?;
 
     let sig = EcdsaSig::from_der(&der)?;
-    // P-521 -> 66 bytes
-    let size = (group.degree() as i32 + 7) / 8;
+    let size = ec_size(crv) as i32;
     Ok([sig.r().to_vec_padded(size)?, sig.s().to_vec_padded(size)?].concat())
 }
 
 pub(crate) fn verify(
     alg: i32,
     crv: Option<i32>,
-    key: &Vec<u8>,
+    key: &PKey<Public>,
     content: &Vec<u8>,
     signature: &Vec<u8>,
 ) -> CoseResultWithRet<bool> {
     if alg == EDDSA {
-        let key = PKey::public_key_from_raw_bytes(
-            key,
-            okp_id(require_crv(crv, &[keys::ED25519, keys::ED448])?)?,
-        )?;
-        return Ok(Verifier::new_without_digest(&key)?.verify_oneshot(signature, content)?);
+        require_crv(crv, &[keys::ED25519, keys::ED448])?;
+        return Ok(Verifier::new_without_digest(key)?.verify_oneshot(signature, content)?);
     }
 
     let (message_digest, _) = digests(alg)?;
     if matches!(alg, PS256 | PS384 | PS512) {
-        let key = PKey::from_rsa(Rsa::public_key_from_der(key)?)?;
-        let mut verifier = Verifier::new(message_digest, &key)?;
+        let mut verifier = Verifier::new(message_digest, key)?;
         verifier.set_rsa_padding(Padding::PKCS1_PSS)?;
         verifier.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
         verifier.update(&content)?;
         return Ok(verifier.verify(&signature)?);
     }
-    let group = ec_group(match alg {
+    let crv = match alg {
         ES256K => require_crv(crv, &[keys::SECP256K1])?,
         _ => require_crv(crv, &[keys::P_256, keys::P_384, keys::P_521])?,
-    })?;
-    let mut ctx = BigNumContext::new()?;
-    let point = EcPoint::from_bytes(&group, key, &mut ctx)?;
-    let final_key = PKey::from_ec_key(EcKey::from_public_key(&group, &point)?)?;
+    };
 
-    // P-521 -> 66 bytes
-    let size = (group.degree() as usize + 7) / 8;
+    let size = ec_size(crv);
     if signature.len() != 2 * size {
         return Ok(false);
     }
@@ -374,7 +418,7 @@ pub(crate) fn verify(
     let der = EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?
         .to_der()?;
 
-    let mut verifier = Verifier::new(message_digest, &final_key)?;
+    let mut verifier = Verifier::new(message_digest, key)?;
     verifier.update(&content)?;
     Ok(verifier.verify(&der)?)
 }
@@ -582,25 +626,27 @@ fn oaep_md(alg: i32) -> CoseResultWithRet<&'static MdRef> {
     })
 }
 
-pub(crate) fn rsa_oaep_enc(key: &Vec<u8>, cek: &Vec<u8>, alg: i32) -> CoseResultWithRet<Vec<u8>> {
-    let rsa_key = PKey::public_key_from_der(key)?;
-    let mut enc = PkeyCtx::new(&rsa_key)?;
+pub(crate) fn rsa_oaep_enc(
+    key: &PKey<Public>,
+    cek: &Vec<u8>,
+    alg: i32,
+) -> CoseResultWithRet<Vec<u8>> {
+    let mut enc = PkeyCtx::new(key)?;
     enc.encrypt_init()?;
     enc.set_rsa_padding(Padding::PKCS1_OAEP)?;
     enc.set_rsa_oaep_md(oaep_md(alg)?)?;
     let mut out: Vec<u8> = Vec::new();
     enc.encrypt_to_vec(cek, &mut out)?;
-    Ok(out.to_vec())
+    Ok(out)
 }
 
 pub(crate) fn rsa_oaep_dec(
-    key: &Vec<u8>,
+    key: &PKey<Private>,
     size: usize,
     cek: &Vec<u8>,
     alg: i32,
 ) -> CoseResultWithRet<Vec<u8>> {
-    let rsa_key = PKey::private_key_from_der(key)?;
-    let mut enc = PkeyCtx::new(&rsa_key)?;
+    let mut enc = PkeyCtx::new(key)?;
     enc.decrypt_init()?;
     enc.set_rsa_padding(Padding::PKCS1_OAEP)?;
     enc.set_rsa_oaep_md(oaep_md(alg)?)?;
@@ -647,35 +693,26 @@ pub(crate) fn verify_chain(chain: &[Vec<u8>]) -> CoseResult {
 pub(crate) fn ecdh_derive_key(
     crv_rec: Option<i32>,
     crv_send: Option<i32>,
-    receiver_key: &Vec<u8>,
-    sender_key: &Vec<u8>,
+    receiver_key: &PKey<Public>,
+    sender_key: &PKey<Private>,
 ) -> CoseResultWithRet<Vec<u8>> {
-    let mut ctx = BigNumContext::new()?;
-    let public = match crv_rec {
-        None => X509::from_der(receiver_key)?.public_key()?,
-        Some(crv) if matches!(crv, keys::X25519 | keys::X448) => {
-            PKey::public_key_from_raw_bytes(receiver_key, okp_id(crv)?)?
-        }
-        Some(crv) => {
-            let group = ec_group(crv)?;
-            let point = EcPoint::from_bytes(&group, receiver_key, &mut ctx)?;
-            PKey::from_ec_key(EcKey::from_public_key(&group, &point)?)?
-        }
-    };
-    let private = match crv_send {
-        None => PKey::private_key_from_der(sender_key)?,
-        Some(crv) if matches!(crv, keys::X25519 | keys::X448) => {
-            PKey::private_key_from_raw_bytes(sender_key, okp_id(crv)?)?
-        }
-        Some(crv) => {
-            let group = ec_group(crv)?;
-            let scalar = BigNum::from_slice(sender_key)?;
-            let point = EcPoint::new(&group)?;
-            PKey::from_ec_key(EcKey::from_private_components(&group, &scalar, &point)?)?
-        }
-    };
-    let mut deriver = Deriver::new(&private)?;
-    deriver.set_peer(&public)?;
+    if matches!((crv_rec, crv_send), (Some(a), Some(b)) if a != b) {
+        return Err(CoseError::Invalid(CoseField::Crv));
+    }
+    for crv in [crv_rec, crv_send].into_iter().flatten() {
+        require_crv(
+            Some(crv),
+            &[
+                keys::P_256,
+                keys::P_384,
+                keys::P_521,
+                keys::X25519,
+                keys::X448,
+            ],
+        )?;
+    }
+    let mut deriver = Deriver::new(sender_key)?;
+    deriver.set_peer(receiver_key)?;
     Ok(deriver.derive_to_vec()?)
 }
 
@@ -785,7 +822,7 @@ mod tests {
         let result = verify(
             ES256,
             Some(keys::P_256),
-            &key,
+            &import_public(keys::EC2, Some(keys::P_256), &key).unwrap(),
             &b"content".to_vec(),
             &vec![0; 10],
         );

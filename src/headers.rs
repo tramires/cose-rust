@@ -321,7 +321,7 @@ impl CoseHeader {
         Ok(())
     }
 
-    /// Sets sender X509 private key in DER format, to be used when encoding a message with ECDH.
+    /// Sets sender X509 private key in DER format (PKCS#8 or SEC1), to be used when encoding a message with ECDH.
     pub fn set_x5_private(&mut self, x5: impl Into<Vec<u8>>) {
         self.clear_key_sender();
         self.x5_private = x5.into();

@@ -619,3 +619,43 @@ fn x5chain() -> Vec<Vec<u8>> {
         include_bytes!("x5chain/root.der").to_vec(),
     ]
 }
+
+#[test]
+fn key_change_clears_cache() -> CoseResult {
+    let sign_with = |key: &CoseKey| -> CoseResultWithRet<Vec<u8>> {
+        let mut msg = CoseMessage::new_sign();
+        msg.payload = CONTENT.to_vec();
+        msg.header.set_alg(algs::ES256, Protected);
+        msg.key(key)?;
+        msg.secure_content(None)?;
+        msg.encode()?;
+        Ok(msg.bytes)
+    };
+    let verify_with = |bytes: Vec<u8>, kid: &[u8]| -> CoseResult {
+        let mut msg = CoseMessage::new_from_bytes(bytes)?;
+        msg.init_decoder(None)?;
+        msg.key(&get_key(kid)?)?;
+        msg.decode(None, None)?;
+        Ok(())
+    };
+
+    let meri = b"meriadoc.brandybuck@buckland.example";
+
+    let mut key = get_key(b"11")?;
+    verify_with(sign_with(&key)?, b"11")?;
+
+    key.set_x(
+        hex::decode("65eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d").unwrap(),
+    );
+    key.set_y(
+        hex::decode("1e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c").unwrap(),
+    );
+    key.set_d(
+        hex::decode("aff907c99f9ad3aae6c4cdf21122bce2bd68b5283e6907154ad911840fa208cf").unwrap(),
+    );
+
+    let bytes = sign_with(&key)?;
+    verify_with(bytes.clone(), meri)?;
+    assert!(verify_with(bytes, b"11").is_err());
+    Ok(())
+}

@@ -1,8 +1,10 @@
 #![doc = include_str!("../docs/keys.md")]
-use crate::algs::{rsa_private_der, rsa_public_der};
+use crate::algs::{import_private, import_public, rsa_private_der, rsa_public_der};
 use crate::cbor::{Decoder, Encoder, Type};
 use crate::common::{get_alg_id, get_crv_id, get_key_op_id, get_kty_id, required, text_int_to_id};
 use crate::errors::{CoseError, CoseField, CoseResult, CoseResultWithRet};
+use openssl::pkey::{PKey, Private, Public};
+use std::sync::OnceLock;
 
 pub(crate) const ECDH_KTY: [i32; 2] = [OKP, EC2];
 
@@ -118,6 +120,8 @@ pub struct CoseKey {
     pub(crate) dq: Option<Vec<u8>>,
     pub(crate) qinv: Option<Vec<u8>>,
     pub(crate) other: Option<Vec<Vec<Vec<u8>>>>,
+    priv_cell: OnceLock<PKey<Private>>,
+    pub_cell: OnceLock<PKey<Public>>,
 }
 
 impl CoseKey {
@@ -303,12 +307,19 @@ impl CoseKey {
         self.other = Some(other.into());
     }
 
+    fn clear_key_ob(&mut self) {
+        self.priv_cell.take();
+        self.pub_cell.take();
+    }
+
     fn reg_label(&mut self, label: i32) {
+        self.clear_key_ob();
         self.used.retain(|&x| x != label);
         self.used.push(label);
     }
 
     pub(crate) fn remove_label(&mut self, label: i32) {
+        self.clear_key_ob();
         self.used.retain(|&x| x != label);
     }
 
@@ -327,6 +338,7 @@ impl CoseKey {
 
     /// Decodes the cose-Key.
     pub fn decode(&mut self) -> CoseResult {
+        self.clear_key_ob();
         let mut d = Decoder::new(self.bytes.clone());
         self.decode_key(&mut d)?;
         if self.alg.is_some() {
@@ -586,6 +598,31 @@ impl CoseKey {
         Ok(())
     }
 
+    pub(crate) fn priv_obj(&self) -> CoseResultWithRet<PKey<Private>> {
+        if let Some(k) = self.priv_cell.get() {
+            return Ok(k.clone());
+        }
+        let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
+        let k = import_private(
+            kty,
+            self.crv,
+            &self.get_s_key()?,
+            self.get_pub_key().ok().as_deref(),
+        )?;
+        let _ = self.priv_cell.set(k.clone()); // already checked
+        Ok(k)
+    }
+
+    pub(crate) fn pub_obj(&self) -> CoseResultWithRet<PKey<Public>> {
+        if let Some(k) = self.pub_cell.get() {
+            return Ok(k.clone());
+        }
+        let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
+        let k = import_public(kty, self.crv, &self.get_pub_key()?)?;
+        let _ = self.pub_cell.set(k.clone()); // already checked
+        Ok(k)
+    }
+
     pub(crate) fn get_s_key(&self) -> CoseResultWithRet<Vec<u8>> {
         let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
         match kty {
@@ -615,6 +652,7 @@ impl CoseKey {
             _ => Err(CoseError::Invalid(CoseField::Kty)),
         }
     }
+
     pub(crate) fn get_pub_key(&self) -> CoseResultWithRet<Vec<u8>> {
         let kty = self.kty.ok_or(CoseError::Missing(CoseField::Kty))?;
         match kty {
@@ -729,4 +767,12 @@ fn not_allowed(fields: &[(&Option<Vec<u8>>, CoseField)]) -> CoseResult {
 
 pub(crate) fn required_bytes(field: &Option<Vec<u8>>, name: CoseField) -> CoseResultWithRet<&[u8]> {
     required(field, name).map(Vec::as_slice)
+}
+
+pub(crate) fn optional<T>(r: CoseResultWithRet<T>) -> CoseResultWithRet<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(CoseError::Missing(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }

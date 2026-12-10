@@ -5,7 +5,8 @@ use crate::common::allows;
 use crate::cose_struct;
 use crate::errors::{CoseError, CoseField, CoseResult, CoseResultWithRet};
 use crate::headers::CoseHeader;
-use crate::keys;
+use crate::keys::{self, optional};
+use openssl::pkey::{PKey, Private, Public};
 
 const KEY_OPS_SKEY: [i32; 8] = [
     keys::KEY_OPS_DERIVE_BITS,
@@ -28,8 +29,9 @@ pub struct CoseAgent {
     pub header: CoseHeader,
     pub(crate) payload: Vec<u8>,
     pub(crate) ph_bstr: Vec<u8>,
-    pub(crate) pub_key: Vec<u8>,
     pub(crate) s_key: Vec<u8>,
+    pub(crate) priv_obj: Option<PKey<Private>>,
+    pub(crate) pub_obj: Option<PKey<Public>>,
     pub(crate) context: String,
     pub(crate) crv: Option<i32>,
     pub(crate) key_ops: Vec<i32>,
@@ -78,26 +80,28 @@ impl CoseAgent {
         let check = |ko: &i32| key.key_ops.contains(ko);
         if algs::SIGNING_ALGS.contains(&alg) {
             load_key(
-                &mut self.s_key,
+                &mut self.priv_obj,
                 check(&keys::KEY_OPS_SIGN),
                 is_empty,
-                || key.get_s_key(),
+                || key.priv_obj().map(Some),
             )?;
             load_key(
-                &mut self.pub_key,
+                &mut self.pub_obj,
                 check(&keys::KEY_OPS_VERIFY),
                 is_empty,
-                || key.get_pub_key(),
+                || key.pub_obj().map(Some),
             )?;
         } else if algs::KEY_DISTRIBUTION_ALGS.contains(&alg) || algs::ENCRYPT_ALGS.contains(&alg) {
-            load_key(
-                &mut self.s_key,
-                KEY_OPS_SKEY.iter().any(check),
-                is_empty,
-                || key.get_s_key(),
-            )?;
-            if is_empty && (algs::is_ecdh(alg) || algs::RSA_OAEP.contains(&alg)) {
-                self.pub_key = key.get_pub_key().unwrap_or_default();
+            let checked = KEY_OPS_SKEY.iter().any(check);
+            if algs::is_ecdh(alg) || algs::RSA_OAEP.contains(&alg) {
+                load_key(&mut self.priv_obj, checked, is_empty, || {
+                    key.priv_obj().map(Some)
+                })?;
+                if is_empty {
+                    self.pub_obj = optional(key.pub_obj())?;
+                }
+            } else {
+                load_key(&mut self.s_key, checked, is_empty, || key.get_s_key())?;
             }
         }
         self.crv = key.crv;
@@ -247,7 +251,8 @@ impl CoseAgent {
         }
         self.ph_bstr = self.header.get_protected_bstr(false)?;
         let to_sign = self.to_be_signed(&body_protected, &external_aad, &content, other)?;
-        self.payload = algs::sign(self.header.get_alg()?, self.crv, &self.s_key, &to_sign)?;
+        let key = self.priv_obj.as_ref().ok_or(CoseError::MissingKey)?;
+        self.payload = algs::sign(self.header.get_alg()?, self.crv, key, &to_sign)?;
         Ok(())
     }
 
@@ -262,10 +267,11 @@ impl CoseAgent {
             return Err(CoseError::Invalid(CoseField::KeyOp));
         }
         let to_ver = self.to_be_signed(&body_protected, &external_aad, &content, other)?;
+        let key = self.pub_obj.as_ref().ok_or(CoseError::MissingKey)?;
         algs::verify(
             self.header.get_alg()?,
             self.crv,
-            &self.pub_key,
+            key,
             &to_ver,
             &self.payload,
         )
@@ -273,38 +279,32 @@ impl CoseAgent {
 
     fn ecdh(&self, sender: bool) -> CoseResultWithRet<Vec<u8>> {
         let crv = self.crv.ok_or(CoseError::Missing(CoseField::Crv))?;
-        let (public, private, crv_pub, crv_priv) = if sender {
-            if self.pub_key.is_empty() {
-                return Err(CoseError::MissingKey);
-            }
+        if sender {
+            let public = self.pub_obj.as_ref().ok_or(CoseError::MissingKey)?;
             let (private, crv_priv) = if self.header.x5_private.is_empty() {
                 let ecdh_crv = self
                     .header
                     .ecdh_key
                     .crv
                     .ok_or(CoseError::Missing(CoseField::Crv))?;
-                (self.header.ecdh_key.get_s_key()?, Some(ecdh_crv))
+                (self.header.ecdh_key.priv_obj()?, Some(ecdh_crv))
             } else {
-                (self.header.x5_private.clone(), None)
+                (algs::import_der(&self.header.x5_private)?, None)
             };
-            (self.pub_key.clone(), private, Some(crv), crv_priv)
-        } else {
-            if self.s_key.is_empty() {
-                return Err(CoseError::MissingKey);
+            return algs::ecdh_derive_key(Some(crv), crv_priv, public, &private);
+        }
+        let private = self.priv_obj.as_ref().ok_or(CoseError::MissingKey)?;
+        let (public, crv_pub) = match &self.header.x5chain_sender {
+            Some(chain) => {
+                algs::verify_chain(chain)?;
+                let cert = chain
+                    .first()
+                    .ok_or(CoseError::Missing(CoseField::X5ChainSender))?;
+                (algs::import_cert(cert)?, None)
             }
-            let (public, crv_public) = match &self.header.x5chain_sender {
-                Some(chain) => {
-                    algs::verify_chain(chain)?;
-                    let cert = chain
-                        .first()
-                        .ok_or(CoseError::Missing(CoseField::X5ChainSender))?;
-                    (cert.clone(), None)
-                }
-                None => (self.header.ecdh_key.get_pub_key()?, Some(crv)),
-            };
-            (public, self.s_key.clone(), crv_public, Some(crv))
+            None => (self.header.ecdh_key.pub_obj()?, Some(crv)),
         };
-        algs::ecdh_derive_key(crv_pub, crv_priv, &public, &private)
+        algs::ecdh_derive_key(crv_pub, Some(crv), &public, private)
     }
 
     fn kdf(&self, sk: &Vec<u8>, size: usize, alg: &i32) -> CoseResultWithRet<Vec<u8>> {
@@ -338,9 +338,11 @@ impl CoseAgent {
             return Ok(cek.clone());
         } else if algs::RSA_OAEP.contains(&alg) {
             if !sender {
-                return algs::rsa_oaep_dec(&self.s_key, size, &cek, alg);
+                let key = self.priv_obj.as_ref().ok_or(CoseError::MissingKey)?;
+                return algs::rsa_oaep_dec(key, size, &cek, alg);
             }
-            self.payload = algs::rsa_oaep_enc(&self.pub_key, &cek, alg)?;
+            let key = self.pub_obj.as_ref().ok_or(CoseError::MissingKey)?;
+            self.payload = algs::rsa_oaep_enc(key, &cek, alg)?;
             return Ok(cek.clone());
         } else if algs::DIRECT_HKDF.contains(&alg) {
             return self.kdf(&self.s_key, size, true_alg);
@@ -397,11 +399,11 @@ impl CoseAgent {
     }
 }
 
-fn load_key(
-    into: &mut Vec<u8>,
+fn load_key<T: Default>(
+    into: &mut T,
     checked: bool,
     is_empty: bool,
-    get: impl FnOnce() -> CoseResultWithRet<Vec<u8>>,
+    get: impl FnOnce() -> CoseResultWithRet<T>,
 ) -> CoseResult {
     if checked {
         *into = get()?;

@@ -6,7 +6,8 @@ use crate::common::{allows, ph_bstr, required};
 use crate::cose_struct;
 use crate::errors::{CoseError, CoseField, CoseResult, CoseResultWithRet};
 use crate::headers::CoseHeader;
-use crate::keys::{self, CoseKey};
+use crate::keys::{self, optional, CoseKey};
+use openssl::pkey::{PKey, Private, Public};
 
 const SIG: usize = 0;
 const MAC: usize = 1;
@@ -57,8 +58,9 @@ pub struct CoseMessage {
     /// The encoded message bytes.
     pub bytes: Vec<u8>,
     ph_bstr: Vec<u8>,
-    pub_key: Vec<u8>,
     priv_key: Vec<u8>,
+    priv_obj: Option<PKey<Private>>,
+    pub_obj: Option<PKey<Public>>,
     key_encode: bool,
     key_decode: bool,
     crv: Option<i32>,
@@ -75,8 +77,9 @@ impl CoseMessage {
             payload: Vec::new(),
             secured: Vec::new(),
             ph_bstr: Vec::new(),
-            pub_key: Vec::new(),
             priv_key: Vec::new(),
+            priv_obj: None,
+            pub_obj: None,
             key_encode: false,
             key_decode: false,
             crv: None,
@@ -143,19 +146,13 @@ impl CoseMessage {
         if self.context == SIG {
             self.crv = cose_key.crv;
             if allows(&cose_key.key_ops, keys::KEY_OPS_SIGN) {
-                let priv_key = cose_key.get_s_key().unwrap_or_default();
-                if !priv_key.is_empty() {
-                    self.key_encode = true;
-                    self.priv_key = priv_key;
-                }
+                self.priv_obj = optional(cose_key.priv_obj())?;
             }
             if allows(&cose_key.key_ops, keys::KEY_OPS_VERIFY) {
-                let pub_key = cose_key.get_pub_key().unwrap_or_default();
-                if !pub_key.is_empty() {
-                    self.key_decode = true;
-                    self.pub_key = pub_key;
-                }
+                self.pub_obj = optional(cose_key.pub_obj())?;
             }
+            self.key_encode = self.priv_obj.is_some();
+            self.key_decode = self.pub_obj.is_some();
         } else {
             if self.context == ENC {
                 self.base_iv = cose_key.base_iv.clone();
@@ -240,7 +237,12 @@ impl CoseMessage {
                 &self.payload,
                 None,
             )?;
-            algs::sign(alg, self.crv, &self.priv_key, &to_sign)?
+            algs::sign(
+                alg,
+                self.crv,
+                self.priv_obj.as_ref().ok_or(CoseError::MissingKey)?,
+                &to_sign,
+            )?
         } else {
             self.seal(&self.priv_key, alg, aad, &self.base_iv, true)?
         };
@@ -487,7 +489,7 @@ impl CoseMessage {
     /// Verifies or decrypts the message and returns its payload.
     ///
     /// Requires [`init_decoder`](Self::init_decoder) and a key set on the message with
-    /// [`key`](Self::key) for signle agent messages, or on the agent (signer/recipient) for
+    /// [`key`](Self::key) for single agent messages, or on the agent (signer/recipient) for
     /// multiple agent messages.
     pub fn decode(
         &mut self,
@@ -523,7 +525,13 @@ impl CoseMessage {
                 &self.payload,
                 None,
             )?;
-            if !algs::verify(alg, self.crv, &self.pub_key, &to_ver, &self.secured)? {
+            if !algs::verify(
+                alg,
+                self.crv,
+                self.pub_obj.as_ref().ok_or(CoseError::MissingKey)?,
+                &to_ver,
+                &self.secured,
+            )? {
                 return Err(CoseError::Invalid(CoseField::Signature));
             }
             return Ok(self.payload.clone());
@@ -533,7 +541,7 @@ impl CoseMessage {
 
     fn verify_agent(&self, index: usize, aad: &[u8]) -> CoseResultWithRet<Vec<u8>> {
         let agent = &self.agents[index];
-        if agent.pub_key.is_empty() {
+        if agent.pub_obj.is_none() {
             return Err(CoseError::MissingKey);
         }
         if !agent.verify(&self.payload, aad, &self.ph_bstr, None)? {
@@ -680,7 +688,7 @@ impl CoseMessage {
             )
     }
 
-    /// Adds an already signed counter signature to the signer/recipient
+    /// Adds an already signed counter signature to the message.
     pub fn add_counter_sig(&mut self, counter: CoseAgent) -> CoseResult {
         self.require_secured()?;
         self.header.add_counter(counter)
