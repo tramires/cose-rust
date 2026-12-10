@@ -6,7 +6,7 @@ use cose::headers::{
     Bucket::{Critical, Protected, Unprotected},
     ContentTypeTypes,
 };
-use cose::keys::CoseKey;
+use cose::keys::{self, CoseKey};
 use cose::message::CoseMessage;
 
 const CONTENT: &[u8] = b"This is the content.";
@@ -657,5 +657,53 @@ fn key_change_clears_cache() -> CoseResult {
     let bytes = sign_with(&key)?;
     verify_with(bytes.clone(), meri)?;
     assert!(verify_with(bytes, b"11").is_err());
+    Ok(())
+}
+
+#[test]
+fn private_key_without_pub_point() -> CoseResult {
+    let mut key = CoseKey::new();
+    key.set_kty(keys::EC2);
+    key.set_crv(keys::P_256);
+    key.set_d(
+        hex::decode("57c92077664146e876760c9520d054aa93c3afb04e306705db6090308507b4d3").unwrap(),
+    );
+
+    let mut sign = CoseMessage::new_sign();
+    sign.payload = CONTENT.to_vec();
+    sign.header.set_alg(algs::ES256, Protected);
+    sign.key(&key)?;
+    sign.secure_content(None)?;
+    sign.encode()?;
+
+    let mut ver = CoseMessage::new_from_bytes(sign.bytes)?;
+    ver.init_decoder(None)?;
+    ver.key(&get_key(b"11")?)?;
+    ver.decode(None, None)?;
+    Ok(())
+}
+
+#[test]
+fn private_key_with_public_point_compressed() -> CoseResult {
+    let mut key = get_key(b"11")?;
+    key.set_y_parity(false);
+
+    let mut sign = CoseMessage::new_sign();
+    sign.payload = CONTENT.to_vec();
+    sign.header.set_alg(algs::ES256, Protected);
+    sign.key(&key)?;
+    sign.secure_content(None)?;
+    sign.encode()?;
+
+    let mut ver = CoseMessage::new_from_bytes(sign.bytes.clone())?;
+    ver.init_decoder(None)?;
+    ver.key(&key)?;
+    ver.decode(None, None)?;
+
+    let mut wrong_parity = CoseMessage::new_from_bytes(sign.bytes)?;
+    wrong_parity.init_decoder(None)?;
+    key.set_y_parity(true);
+    wrong_parity.key(&key)?;
+    assert!(wrong_parity.decode(None, None).is_err());
     Ok(())
 }

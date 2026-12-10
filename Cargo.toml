@@ -1,6 +1,6 @@
 [package]
 name = "cose-rust"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["Tiago Ramires"]
 license = "MIT"
 description = "CBOR Object Signing and Encryption (COSE, RFC 9052/9053): signatures, MACs, encryption and key distribution"

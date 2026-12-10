@@ -278,6 +278,7 @@ pub(crate) fn import_public(
 pub(crate) fn import_cert(cert: &[u8]) -> CoseResultWithRet<PKey<Public>> {
     Ok(X509::from_der(cert)?.public_key()?)
 }
+
 pub(crate) fn import_der(key: &[u8]) -> CoseResultWithRet<PKey<Private>> {
     Ok(PKey::private_key_from_der(key)?)
 }

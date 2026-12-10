@@ -1,5 +1,7 @@
 # Key types
 
+A key only needs the components its use requires.
+
 | `kty` | Always | Public components | Private components |
 |-------|--------|-------------------|--------------------|
 | EC2 | `crv` | `x`, `y` (or its sign bit, with [`set_y_parity`](CoseKey::set_y_parity)) | `d` |
@@ -7,7 +9,8 @@
 | Symmetric | | | `k` |
 | RSA ([RFC 8230](https://www.rfc-editor.org/rfc/rfc8230)) | `n`, `e` | | `d`, `p`, `q`, `dp`, `dq`, `qinv` |
 
-A key only needs the components its use requires.
+The OpenSSL key is built on first use and kept while the `CoseKey` (or a message using it) lives;
+setting any components rebuilds it.
 
 # Key operations
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+### Breaking
+
+- Key material is validated at `key()`: an invalid component, or a multi-prime RSA private key (unsupported), now fails there even if the operation would not use it;
+
+### Fixed
+
+- ECDH rejects curves outside RFC 9053 (P-256/384/521, X25519, X448).
+
+### Changed
+
+- Asymmetric keys are built once per `CoseKey` and reused (faster signing/verifying with a reused key).
+
 ## 0.3.0
 
 ### Breaking
