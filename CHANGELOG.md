@@ -12,7 +12,7 @@
 
 ### Changed
 
-- Asymmetric keys are built once per `CoseKey` and reused (faster signing/verifying with a reused key).
+- Asymmetric keys are built once per `CoseKey` and reused, speeding up every asymmetric operation with a reused key.
 
 ## 0.3.0
 
