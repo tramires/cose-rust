@@ -29,7 +29,9 @@ cose-rust = "<version>"
 ```
 
 The cryptographic operations use OpenSSL, built from source by default. To link against the system's
-OpenSSL instead, use `default-features = false`.
+OpenSSL instead, use `default-features = false`. 
+
+ECDSA signatures are deterministic ([RFC 6979]), which requires OpenSSL 3.2 or later: with system's OpenSSL (`default-features = false` or `OPENSSL_NO_VENDOR`), the build fails on older versions. 
 
 Documentation and examples for every message type can be found on [docs.rs](https://docs.rs/cose-rust).
 
@@ -53,3 +55,4 @@ This project is licensed under the [MIT License](LICENSE).
 [RFC 8230]: https://datatracker.ietf.org/doc/html/rfc8230
 [RFC 9360]: https://www.rfc-editor.org/rfc/rfc9360.html
 [COSE Working Group test vectors]: https://github.com/cose-wg/Examples
+[RFC 6979]: https://www.rfc-editor.org/rfc/rfc6979/
